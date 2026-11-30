@@ -95,6 +95,8 @@ class OpenH264Decoder final : public Decoder {
   OpenH264DecoderPtr decoder_;
   bool initialized_ = false;
   VideoFormat output_format_ = {};
+  // The parameter sets the track came with, given again to every decoder opened for it.
+  std::vector<uint8_t> extradata_;
 
 public:
   OpenH264Decoder() = default;
@@ -119,29 +121,10 @@ public:
         break;
     }
 
-    auto& loader = OpenH264Loader::getInstance();
-    if (!loader.load()) {
+    extradata_.assign(options.extradata.begin(), options.extradata.end());
+    auto decoder = openDecoder();
+    if (!decoder) {
       return OM_CODEC_OPEN_FAILED;
-    }
-
-    ISVCDecoder* raw_decoder = nullptr;
-    if (loader.WelsCreateDecoder(&raw_decoder) != 0 || !raw_decoder) {
-      return OM_CODEC_OPEN_FAILED;
-    }
-    OpenH264DecoderPtr decoder(raw_decoder);
-
-    SDecodingParam param = {};
-    param.eEcActiveIdc = ERROR_CON_DISABLE;
-    param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_AVC;
-
-    if (decoder->Initialize(&param) != 0) {
-      return OM_CODEC_OPEN_FAILED;
-    }
-
-    if (!options.extradata.empty()) {
-      unsigned char* data[3] = {nullptr, nullptr, nullptr};
-      SBufferInfo buf_info = {};
-      decoder->DecodeFrame2(options.extradata.data(), static_cast<int>(options.extradata.size()), data, &buf_info);
     }
 
     output_format_.width = options.format.video.width;
@@ -161,55 +144,104 @@ public:
     return info;
   }
 
+  // A stream with B-frames is decoded in one order and shown in another: OpenH264 holds pictures
+  // back and hands them out in display order, so the picture that comes out of a call is generally
+  // not the one the packet just given carried. Each packet's timestamp therefore travels through the
+  // decoder with it (uiInBsTimeStamp) and comes back out on its own picture (uiOutYuvTimeStamp).
+  //
+  // DecodeFrameNoDelay rather than DecodeFrame2: DecodeFrame2 leaves the reordered pictures in the
+  // decoder's pool until a later call, and with four reference frames that pool runs dry
+  // ("PrefetchPic ERROR") and pictures are lost outright.
   auto decode(const Packet& packet) -> Result<std::vector<Frame>, OMError> override {
     if (!decoder_) return Err(OM_CODEC_DECODE_FAILED);
 
     std::vector<Frame> frames;
-    SBufferInfo buf_info = {};
     unsigned char* data[3] = {nullptr, nullptr, nullptr};
 
-    std::span<const uint8_t> raw = packet.bytes;
-
-    int ret;
     if (packet.bytes.empty()) {
-      ret = decoder_->DecodeFrame2(nullptr, 0, data, &buf_info);
-    } else {
-      ret = decoder_->DecodeFrame2(raw.data(), static_cast<int>(raw.size()), data, &buf_info);
+      // End of stream: everything still held for reordering comes out.
+      int end_of_stream = 1;
+      decoder_->SetOption(DECODER_OPTION_END_OF_STREAM, &end_of_stream);
+      while (remainingFrames() > 0) {
+        SBufferInfo buf_info = {};
+        decoder_->FlushFrame(data, &buf_info);
+        if (buf_info.iBufferStatus != 1) break;
+        frames.push_back(takePicture(data, buf_info));
+      }
+      return Ok(std::move(frames));
     }
 
-    if (ret != 0) {
+    SBufferInfo buf_info = {};
+    buf_info.uiInBsTimeStamp = static_cast<unsigned long long>(packet.pts);
+    const int ret = decoder_->DecodeFrameNoDelay(packet.bytes.data(), static_cast<int>(packet.bytes.size()), data,
+                                                 &buf_info);
+
+    if (buf_info.iBufferStatus == 1) frames.push_back(takePicture(data, buf_info));
+    if (ret != 0 && frames.empty()) {
       return Err(OM_CODEC_DECODE_FAILED);
-    }
-
-    if (buf_info.iBufferStatus == 1) {
-      output_format_.width = buf_info.UsrData.sSystemBuffer.iWidth;
-      output_format_.height = buf_info.UsrData.sSystemBuffer.iHeight;
-
-      Picture pic(OM_FORMAT_YUV420P, output_format_.width, output_format_.height);
-
-      const auto [luma_w, luma_h] = getPlaneDimensions(OM_FORMAT_YUV420P, 0, output_format_.width, output_format_.height);
-      const auto [chroma_w, chroma_h] = getPlaneDimensions(OM_FORMAT_YUV420P, 1, output_format_.width, output_format_.height);
-
-      copyPlane(pic.planes.data[0], pic.planes.linesize[0], data[0], buf_info.UsrData.sSystemBuffer.iStride[0], luma_w, luma_h);
-      copyPlane(pic.planes.data[1], pic.planes.linesize[1], data[1], buf_info.UsrData.sSystemBuffer.iStride[1], chroma_w, chroma_h);
-      copyPlane(pic.planes.data[2], pic.planes.linesize[2], data[2], buf_info.UsrData.sSystemBuffer.iStride[1], chroma_w, chroma_h);
-
-      Frame frame = {};
-      frame.pts = packet.pts;
-      frame.dts = packet.dts;
-      frame.data = std::move(pic);
-      frames.push_back(std::move(frame));
     }
 
     return Ok(std::move(frames));
   }
 
+  // A seek, or a loop back to the start. What is held back for reordering belongs to the old
+  // position and must not come out after it carrying timestamps from before. Draining it is not
+  // enough: once a stream has ended, OpenH264 keeps pictures of its pool tied up and the next pass
+  // runs out of them ("PrefetchPic ERROR"), losing pictures again. A fresh decoder starts clean.
   void flush() override {
-    if (decoder_) {
+    if (!decoder_) return;
+    if (auto decoder = openDecoder()) decoder_ = std::move(decoder);
+  }
+
+private:
+  auto openDecoder() -> OpenH264DecoderPtr {
+    auto& loader = OpenH264Loader::getInstance();
+    if (!loader.load()) return nullptr;
+
+    ISVCDecoder* raw_decoder = nullptr;
+    if (loader.WelsCreateDecoder(&raw_decoder) != 0 || !raw_decoder) return nullptr;
+    OpenH264DecoderPtr decoder(raw_decoder);
+
+    SDecodingParam param = {};
+    param.eEcActiveIdc = ERROR_CON_DISABLE;
+    param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_AVC;
+    if (decoder->Initialize(&param) != 0) return nullptr;
+
+    if (!extradata_.empty()) {
       unsigned char* data[3] = {nullptr, nullptr, nullptr};
       SBufferInfo buf_info = {};
-      decoder_->DecodeFrame2(nullptr, 0, data, &buf_info);
+      decoder->DecodeFrame2(extradata_.data(), static_cast<int>(extradata_.size()), data, &buf_info);
     }
+    return decoder;
+  }
+
+  auto remainingFrames() -> int {
+    int remaining = 0;
+    decoder_->GetOption(DECODER_OPTION_NUM_OF_FRAMES_REMAINING_IN_BUFFER, &remaining);
+    return remaining;
+  }
+
+  auto takePicture(unsigned char* const data[3], const SBufferInfo& buf_info) -> Frame {
+    output_format_.width = buf_info.UsrData.sSystemBuffer.iWidth;
+    output_format_.height = buf_info.UsrData.sSystemBuffer.iHeight;
+
+    Picture pic(OM_FORMAT_YUV420P, output_format_.width, output_format_.height);
+
+    const auto [luma_w, luma_h] = getPlaneDimensions(OM_FORMAT_YUV420P, 0, output_format_.width, output_format_.height);
+    const auto [chroma_w, chroma_h] = getPlaneDimensions(OM_FORMAT_YUV420P, 1, output_format_.width, output_format_.height);
+
+    copyPlane(pic.planes.data[0], pic.planes.linesize[0], data[0], buf_info.UsrData.sSystemBuffer.iStride[0], luma_w, luma_h);
+    copyPlane(pic.planes.data[1], pic.planes.linesize[1], data[1], buf_info.UsrData.sSystemBuffer.iStride[1], chroma_w, chroma_h);
+    copyPlane(pic.planes.data[2], pic.planes.linesize[2], data[2], buf_info.UsrData.sSystemBuffer.iStride[1], chroma_w, chroma_h);
+
+    // The picture's own timestamp, carried through the decoder from the packet it came in.
+    const auto pts = static_cast<int64_t>(buf_info.uiOutYuvTimeStamp);
+    Frame frame = {};
+    frame.pts = pts;
+    // Pictures come out in display order, so the decode order is what is left of it here.
+    frame.dts = pts;
+    frame.data = std::move(pic);
+    return frame;
   }
 };
 
