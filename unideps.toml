@@ -135,7 +135,7 @@ git = "https://github.com/Nelonn/xeve"
 commit = "865dce7ea5104ab2770980713d74e7cc96bc98a8"
 strategy = "cmake-install"
 import_name = "XEVE"
-cmake_options = { XEVD_INSTALL = "ON" }
+cmake_options = { XEVE_INSTALL = "ON" }
 enabled_if = "OPENMEDIA_XEVE"
 
 [dependencies.tiff]

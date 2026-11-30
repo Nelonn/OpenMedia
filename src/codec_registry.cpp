@@ -150,9 +150,6 @@ void registerBuiltInCodecs(CodecRegistry* registry) noexcept {
 #if defined(OPENMEDIA_OPENH264)
   registry->registerCodec(&CODEC_OPENH264);
 #endif
-#if defined(OPENMEDIA_VVDEC)
-  registry->registerCodec(&CODEC_VVDEC);
-#endif
 #if defined(OPENMEDIA_XEVD)
   registry->registerCodec(&CODEC_XEVD);
 #endif

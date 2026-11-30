@@ -51,7 +51,7 @@ integration while maintaining a simple, intuitive API.
 | VP8/VP9      |    ✅    |    ✅    | Hardware, libvpx              |
 | H264/AVC     |    ✅    |    ✅    | Hardware, OpenH264, FFmpeg    |
 | H265/HEVC    |    ✅    |    ✅    | Hardware, FFmpeg              |
-| H266/VVC     |    ✅    |    🔧    | VVdeC (Broken), VVenC, FFmpeg |
+| H266/VVC     |    ✅    |    🔧    | FFmpeg                        |
 | Apple ProRes |    ✅    |    🔧    | Apple Hardware + FFmpeg only  |
 | EVC          | Untested | Untested | xevd, xeve                    |
 
@@ -89,8 +89,8 @@ OpenMedia provides interfaces for hardware-accelerated decoding and encoding:
 | Vulkan Video     | Unstable (at least AMD) | Windows/Linux |
 | DirectX 11 Video |          Done           | Windows       |
 | DirectX 12 Video |          Done           | Windows       |
-| CUDA/NVDEC       |           TBD           | Windows/Linux |
-| NVENC            |           TBD           | Windows/Linux |
+| NVDEC            |          Done           | Windows/Linux |
+| NVENC            |          Done           | Windows/Linux |
 | Intel® Media SDK |           🔧            | Windows       |
 | MediaCodec       |        Untested         | Android       |
 
@@ -106,7 +106,7 @@ OpenMedia provides interfaces for hardware-accelerated decoding and encoding:
 | MP4/MOV/M4A (BMFF)      |    ✅    |   🔧   | ISO Base Media File Format              |
 | MOV/QuickTime (BMFF)    |    ✅    |   🔧   | Apple QuickTime format                  |
 | MPEG-DASH               |    ✅    |   -    | MPD, fragmented MP4 segments            |
-| HLS                     |    ✅    |   -    | M3U8 playlists, fragmented MP4 segments |
+| HLS                     |    ✅    |   -    | M3U8 playlists, fMP4 and MPEG-TS segments |
 | Ogg                     |    ✅    |   ✅   | Ogg container                           |
 | WAV                     |    ✅    |   ✅   | WAV container                           |
 | FLAC                    |    ✅    |   ✅   | FLAC container                          |
@@ -119,16 +119,28 @@ OpenMedia provides interfaces for hardware-accelerated decoding and encoding:
 
 ### Requirements
 
-- CMake 3.21+
+- CMake 3.22+
+- [UniDeps](https://github.com/Nelonn/unideps) on `PATH` (fetches and builds the codec libraries listed in
+  `unideps.toml` during CMake configure)
 - C++20 compatible compiler (Clang, MSVC, GCC)
 
 ### Example Build
 
 ```bash
-mkdir build && cd build
-cmake .. -DOPENMEDIA_EXAMPLES=ON
-cmake --build .
+cmake -S . -B build -DOPENMEDIA_EXAMPLES=ON
+cmake --build build
 ```
+
+Codecs are switched on and off with the `OPENMEDIA_*` options in [Options.cmake](Options.cmake).
+
+### Using an installed OpenMedia
+
+```cmake
+find_package(OpenMedia 0.1 REQUIRED)
+target_link_libraries(app PRIVATE OpenMedia::OpenMedia)
+```
+
+The library version is available at compile time from `<openmedia/version.h>` (`OPENMEDIA_VERSION_STRING`).
 
 ---
 
@@ -175,7 +187,19 @@ int main() {
 
 ## License
 
-OpenMedia is provided under the terms of its respective license. See [LICENSE](LICENSE) for details.
+OpenMedia itself is released under the MIT License, see [LICENSE](LICENSE).
+
+The codec libraries it links keep their own licenses, and some formats are covered by patents. If you
+redistribute a build, check what you enabled:
+
+- **FDK-AAC** (`OPENMEDIA_FDK_AAC`, off by default) uses a license that is not considered free and restricts
+  redistribution.
+- **OpenH264** is loaded at runtime; Cisco covers the H.264 patent royalties only when the prebuilt binary is
+  downloaded from Cisco, not when you build or ship your own.
+- **FFmpeg** (`OPENMEDIA_FFMPEG`, on by default on Linux) is loaded at runtime from the system and is LGPL or
+  GPL depending on how it was built. H.264, H.265 and other formats it decodes may require patent licenses.
+- Hardware backends (VA-API, DirectX, VideoToolbox, AMF, NVIDIA, Vulkan Video) use the codecs licensed by the
+  OS or the GPU vendor.
 
 ---
 

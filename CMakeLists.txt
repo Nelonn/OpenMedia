@@ -109,8 +109,13 @@ target_sources(OpenMedia PRIVATE
         src/video/raw_video_decoder.cpp
 )
 
+set(OPENMEDIA_VERSION_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/include/openmedia/version.h")
+configure_file(cmake/version.h.in "${OPENMEDIA_VERSION_HEADER}" @ONLY)
+target_sources(OpenMedia PRIVATE "${OPENMEDIA_VERSION_HEADER}")
+
 target_include_directories(OpenMedia PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated/include>
     $<INSTALL_INTERFACE:include>
 )
 
@@ -158,7 +163,8 @@ endif ()
 
 if (OPENMEDIA_VULKAN_VIDEO OR OPENMEDIA_AMF)
     #target_link_libraries(OpenMedia PRIVATE Vulkan::Headers)
-    target_link_libraries(OpenMedia PRIVATE VulkanHeaders::VulkanHeaders)
+    # Header-only and needed only while compiling, so keep it out of the exported link interface.
+    target_link_libraries(OpenMedia PRIVATE $<BUILD_INTERFACE:VulkanHeaders::VulkanHeaders>)
     target_sources(OpenMedia PRIVATE include/openmedia/hw_vulkan.h)
     target_sources(OpenMedia PRIVATE src/hw_vulkan.cpp)
     target_sources(OpenMedia PRIVATE src/hw_vulkan_priv.hpp)
@@ -452,20 +458,6 @@ if (OPENMEDIA_OPENH264)
     target_include_directories(OpenMedia PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/openh264)
 endif ()
 
-if (OPENMEDIA_VVDEC)
-    #if (AUI_BOOT)
-    #    auib_import(vvdec https://github.com/fraunhoferhhi/vvdec
-    #            VERSION 7df9d1f978433092d06537b3fe2f92a7fc33adcc
-    #            CMAKE_ARGS -DVVDEC_ENABLE_X86_SIMD=${VVDEC_ENABLE_X86_SIMD})
-    #elseif (NOT TARGET dav1d::dav1d)
-    #    add_subdirectory(third_party/external/vvdec)
-    #endif ()
-    add_subdirectory(third_party/external/vvdec)
-    target_link_libraries(OpenMedia PRIVATE vvdec)
-    target_sources(OpenMedia PRIVATE src/video/vvdec.cpp)
-    target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_VVDEC)
-endif ()
-
 if (OPENMEDIA_XEVD)
     target_link_libraries(OpenMedia PRIVATE XEVD::xevd)
     target_sources(OpenMedia PRIVATE src/video/xevd.cpp)
@@ -505,11 +497,43 @@ if (OPENMEDIA_INSTALL)
         FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
     )
 
+    set(OPENMEDIA_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/OpenMedia")
+
     install(EXPORT OpenMediaTargets
-        FILE OpenMediaConfig.cmake
+        FILE OpenMediaTargets.cmake
         NAMESPACE OpenMedia::
-        DESTINATION lib/cmake/OpenMedia
+        DESTINATION "${OPENMEDIA_CMAKE_DIR}"
     )
+
+    # Every namespaced target OpenMedia links (Pkg::lib) comes from find_package(Pkg),
+    # which a consumer of the static library must repeat.
+    set(OPENMEDIA_PACKAGE_DEPENDENCIES "")
+    get_target_property(_openmedia_links OpenMedia LINK_LIBRARIES)
+    foreach (_lib IN LISTS _openmedia_links)
+        if (_lib MATCHES "^([A-Za-z0-9_.+-]+)::")
+            list(APPEND OPENMEDIA_PACKAGE_DEPENDENCIES "${CMAKE_MATCH_1}")
+        endif ()
+    endforeach ()
+    list(REMOVE_DUPLICATES OPENMEDIA_PACKAGE_DEPENDENCIES)
+    list(JOIN OPENMEDIA_PACKAGE_DEPENDENCIES " " OPENMEDIA_PACKAGE_DEPENDENCIES)
+
+    include(CMakePackageConfigHelpers)
+    configure_package_config_file(
+        cmake/OpenMediaConfig.cmake.in
+        "${CMAKE_CURRENT_BINARY_DIR}/OpenMediaConfig.cmake"
+        INSTALL_DESTINATION "${OPENMEDIA_CMAKE_DIR}"
+    )
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/OpenMediaConfigVersion.cmake"
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMinorVersion
+    )
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/OpenMediaConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/OpenMediaConfigVersion.cmake"
+        DESTINATION "${OPENMEDIA_CMAKE_DIR}"
+    )
+    install(FILES "${OPENMEDIA_VERSION_HEADER}" DESTINATION include/openmedia)
 endif ()
 
 if (OPENMEDIA_EXAMPLES)

@@ -1,0 +1,22 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+# A static OpenMedia carries its codec libraries as link-only dependencies,
+# so the consumer has to be able to resolve them too.
+set(OPENMEDIA_STATIC @OPENMEDIA_STATIC@)
+if (OPENMEDIA_STATIC)
+    foreach (_openmedia_dep IN ITEMS @OPENMEDIA_PACKAGE_DEPENDENCIES@)
+        # Prefer the package's own config: CMake's Find modules (FindPNG, FindTIFF, ...)
+        # name their targets differently from the ones OpenMedia was linked against.
+        find_package(${_openmedia_dep} CONFIG QUIET)
+        if (NOT ${_openmedia_dep}_FOUND)
+            find_dependency(${_openmedia_dep})
+        endif ()
+    endforeach ()
+    unset(_openmedia_dep)
+endif ()
+
+include("${CMAKE_CURRENT_LIST_DIR}/OpenMediaTargets.cmake")
+
+check_required_components(OpenMedia)
