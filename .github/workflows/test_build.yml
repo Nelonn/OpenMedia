@@ -72,6 +72,20 @@ jobs:
           Remove-Item -Recurse -Force $tempDir
           "$destDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
+      - name: UniDeps version
+        run: unideps --version
+
+      # Only the compressed package archives are cached: unideps unpacks installed/
+      # from them, and sources/ (git checkouts) are too large to be worth it.
+      - name: Restore UniDeps cache
+        id: unideps-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.unideps/cache
+          key: unideps-${{ matrix.os }}-${{ runner.arch }}-${{ matrix.compiler }}-${{ hashFiles('unideps.toml', 'third_party/*.patch') }}
+          restore-keys: |
+            unideps-${{ matrix.os }}-${{ runner.arch }}-${{ matrix.compiler }}-
+
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -131,6 +145,24 @@ jobs:
 
       - name: CMake Configure
         run: cmake -B build -GNinja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DOPENMEDIA_EXAMPLES=ON -DOPENMEDIA_INSTALL=OFF ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && matrix.compiler == 'Clang' && '-DCMAKE_SYSTEM_PROCESSOR="arm64" -DCMAKE_C_FLAGS="-target aarch64-pc-windows-msvc" -DCMAKE_CXX_FLAGS="-target aarch64-pc-windows-msvc"' || '' }} ${{ runner.os == 'Windows' && '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded' || '' }}
+
+      # Saved right after configure (where unideps builds everything), so it is kept even
+      # when the OpenMedia build itself fails. Not saved after a failed configure: a partial
+      # cache under the exact key would block later saves.
+      - name: Save UniDeps cache
+        if: steps.unideps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.unideps/cache
+          key: ${{ steps.unideps-cache.outputs.cache-primary-key }}
+
+      - name: Upload UniDeps logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unideps-logs-${{ matrix.os }}-${{ runner.arch }}-${{ matrix.compiler }}
+          path: ~/.unideps/logs
+          if-no-files-found: ignore
 
       - name: CMake Build
         run: cmake --build build --target OpenMediaExample
