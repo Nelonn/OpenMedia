@@ -112,9 +112,8 @@ enabled_if = "OPENMEDIA_TGA"
 
 [dependencies.dav1d]
 git = "https://github.com/Nelonn/dav1d"
-commit = "97cf1af365f41bf9921f2a7427f1ce6f61639c22"
+commit = "720443f7bf84075ca8c929e8ec68968c6873810a"
 strategy = "cmake-install"
-patches = [ "third_party/dav1d-msvc-stdatomic.patch" ]
 enabled_if = "OPENMEDIA_DAV1D"
 
 [dependencies.vpx]
