@@ -118,7 +118,7 @@ enabled_if = "OPENMEDIA_DAV1D"
 
 [dependencies.vpx]
 git = "https://github.com/Nelonn/libvpx-cmake"
-commit = "6e5055774f8304656101e7ccabd4d53ca958ebd0"
+commit = "4f5945c06491986df7581488d139ccfc3d77c486"
 strategy = "cmake-install"
 enabled_if = "OPENMEDIA_VPX"
 
