@@ -8,6 +8,9 @@ on:
     branches:
       - main
 
+env:
+  LLVM_VERSION: 23.1.7 # Clang on Windows
+
 jobs:
   test_builds:
     name: ${{ matrix.os }} (${{ matrix.compiler }})
@@ -136,12 +139,49 @@ jobs:
           echo "CC=gcc" >> $env:GITHUB_ENV
           echo "CXX=g++" >> $env:GITHUB_ENV
 
+      # Chocolatey and the runner image lag behind, so use the official LLVM archive.
+      - name: Restore Clang cache (Windows)
+        id: llvm-cache
+        if: matrix.compiler == 'Clang' && runner.os == 'Windows'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-windows-${{ runner.arch }}
+
+      - name: Download Clang (Windows)
+        if: matrix.compiler == 'Clang' && runner.os == 'Windows' && steps.llvm-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          ARCH=${{ runner.arch == 'ARM64' && 'aarch64' || 'x86_64' }}
+          NAME="clang+llvm-$LLVM_VERSION-$ARCH-pc-windows-msvc"
+          WORK=$(cygpath -u "$RUNNER_TEMP")
+
+          curl -sSfL --retry 3 -o "$WORK/llvm.tar.xz" \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/$NAME.tar.xz"
+
+          # Only the tools and the builtin headers/runtimes are needed, not the LLVM libraries
+          mkdir -p "$WORK/llvm"
+          tar -xJf "$WORK/llvm.tar.xz" -C "$WORK/llvm" --strip-components=1 \
+            --wildcards "$NAME/bin/*" "$NAME/lib/clang/*"
+          rm "$WORK/llvm.tar.xz"
+
+      # Saved right away, so a failed build doesn't throw the download away
+      - name: Save Clang cache (Windows)
+        if: matrix.compiler == 'Clang' && runner.os == 'Windows' && steps.llvm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/llvm
+          key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
+
       - name: Setup Clang (Windows)
         if: matrix.compiler == 'Clang' && runner.os == 'Windows'
+        shell: bash
         run: |
-          choco install llvm -y
-          echo "CC=clang" >> $env:GITHUB_ENV
-          echo "CXX=clang++" >> $env:GITHUB_ENV
+          BIN="$(cygpath -m "$RUNNER_TEMP")/llvm/bin"
+          "$BIN/clang" --version
+          cygpath -w "$BIN" >> "$GITHUB_PATH"
+          echo "CC=$BIN/clang.exe" >> "$GITHUB_ENV"
+          echo "CXX=$BIN/clang++.exe" >> "$GITHUB_ENV"
 
       - name: CMake Configure
         run: cmake -B build -GNinja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DOPENMEDIA_EXAMPLES=ON -DOPENMEDIA_INSTALL=OFF ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && matrix.compiler == 'Clang' && '-DCMAKE_SYSTEM_PROCESSOR="arm64" -DCMAKE_C_FLAGS="-target aarch64-pc-windows-msvc" -DCMAKE_CXX_FLAGS="-target aarch64-pc-windows-msvc"' || '' }} ${{ runner.os == 'Windows' && '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded' || '' }}
