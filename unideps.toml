@@ -161,4 +161,6 @@ commit = "2dd4257364d39c38d79465c4ddc4b93137fe729b"
 strategy = "cmake-install"
 auto_import = true
 libraries = "lib/yuv"
+cmake_options = { LIBYUV_BUILD_TOOLS = "OFF", CAN_COMPILE_SME = "OFF" }
+patches = [ "third_party/libyuv-no-tools.patch" ]
 enabled_if = "OPENMEDIA_EXAMPLES"
