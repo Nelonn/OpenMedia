@@ -7,6 +7,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <deque>
 #include <thread>
 #include <mutex>
@@ -35,6 +36,7 @@
 #include <icodecapi.h>
 
 #include <util/wmf.hpp>
+#include "dx_compat.hpp"
 #include "dx_h264.hpp"
 #include "dx_h265.hpp"
 #include "enc_preset.hpp"
@@ -386,8 +388,8 @@ class DX11Encoder final : public Encoder {
     }
     if (codec == OM_CODEC_AV1) {
       // Without the 10-bit profile NVIDIA's AV1 MFT takes P010, then stops asking for input.
-      return (bit_depth > 8) ? static_cast<uint32_t>(eAVEncAV1VProfile_Main_420_10)
-                             : static_cast<uint32_t>(eAVEncAV1VProfile_Main_420_8);
+      return (bit_depth > 8) ? dx_compat::AV1_PROFILE_MAIN_420_10
+                             : dx_compat::AV1_PROFILE_MAIN_420_8;
     }
     return 0;
   }
@@ -402,7 +404,7 @@ class DX11Encoder final : public Encoder {
       case OM_PRIMARIES_BT2020: return MFVideoPrimaries_BT2020;
       case OM_PRIMARIES_SMPTE428: return MFVideoPrimaries_XYZ;
       case OM_PRIMARIES_SMPTE431: return MFVideoPrimaries_DCI_P3;
-      case OM_PRIMARIES_SMPTE432: return MFVideoPrimaries_Display_P3;
+      case OM_PRIMARIES_SMPTE432: return dx_compat::PRIMARIES_DISPLAY_P3;
       case OM_PRIMARIES_EBU3213: return MFVideoPrimaries_EBU3213;
       // OM_PRIMARIES_FILM has no Media Foundation equivalent.
       default: return MFVideoPrimaries_Unknown;
@@ -442,15 +444,15 @@ class DX11Encoder final : public Encoder {
       const auto& md = mastering;
       // Ours is in 0.0001 nit units; MF wants nits for the maximum and
       // 0.0001 nits for the minimum.
-      type->SetUINT32(MF_MT_MAX_MASTERING_LUMINANCE,
+      type->SetUINT32(dx_compat::MT_MAX_MASTERING_LUMINANCE,
                       md.max_display_mastering_luminance / 10000u);
-      type->SetUINT32(MF_MT_MIN_MASTERING_LUMINANCE,
+      type->SetUINT32(dx_compat::MT_MIN_MASTERING_LUMINANCE,
                       md.min_display_mastering_luminance);
     }
     if (light.has_value) {
       const auto& cll = light;
-      type->SetUINT32(MF_MT_MAX_LUMINANCE_LEVEL, cll.max_content_light_level);
-      type->SetUINT32(MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL,
+      type->SetUINT32(dx_compat::MT_MAX_LUMINANCE_LEVEL, cll.max_content_light_level);
+      type->SetUINT32(dx_compat::MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL,
                       cll.max_pic_average_light_level);
     }
   }
@@ -460,11 +462,11 @@ class DX11Encoder final : public Encoder {
       case OM_COLOR_SPACE_BT709: return MFVideoTransferMatrix_BT709;
       case OM_COLOR_SPACE_BT601: return MFVideoTransferMatrix_BT601;
       case OM_COLOR_SPACE_SMPTE240M: return MFVideoTransferMatrix_SMPTE240M;
-      case OM_COLOR_SPACE_FCC: return MFVideoTransferMatrix_FCC47;
-      case OM_COLOR_SPACE_YCGCO: return MFVideoTransferMatrix_YCgCo;
-      case OM_COLOR_SPACE_RGB: return MFVideoTransferMatrix_Identity;
-      case OM_COLOR_SPACE_CHROMA_DERIVED_NCL: return MFVideoTransferMatrix_Chroma;
-      case OM_COLOR_SPACE_CHROMA_DERIVED_CL: return MFVideoTransferMatrix_Chroma_const;
+      case OM_COLOR_SPACE_FCC: return dx_compat::MATRIX_FCC47;
+      case OM_COLOR_SPACE_YCGCO: return dx_compat::MATRIX_YCGCO;
+      case OM_COLOR_SPACE_RGB: return dx_compat::MATRIX_IDENTITY;
+      case OM_COLOR_SPACE_CHROMA_DERIVED_NCL: return dx_compat::MATRIX_CHROMA;
+      case OM_COLOR_SPACE_CHROMA_DERIVED_CL: return dx_compat::MATRIX_CHROMA_CONST;
       case OM_COLOR_SPACE_BT2020:
         // BT.2020 has separate 10- and 12-bit matrices; always claiming the
         // 10-bit one mis-signals 12-bit content.
@@ -1650,7 +1652,7 @@ private:
       target_profile = D3D11_DECODER_PROFILE_H264_VLD_NOFGT;
     } else if (codec_id_ == OM_CODEC_AV1) {
       // Only Profile0 (4:2:0, 8/10-bit) is exposed by current DXVA drivers.
-      target_profile = D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0;
+      target_profile = dx_compat::DECODER_PROFILE_AV1_VLD_PROFILE0;
     } else if (codec_id_ == OM_CODEC_VP9) {
       target_profile = (bit_depth > 8) ? D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2
                                        : D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0;

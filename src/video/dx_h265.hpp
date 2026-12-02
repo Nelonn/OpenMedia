@@ -8,11 +8,14 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
 #include <dxva.h>
+#include "dx_compat.hpp"
 #endif
 
 #include <openmedia/frame.hpp>
@@ -506,11 +509,11 @@ inline auto isDecodable(const Sps& sps) -> bool {
 // 8-bit 4:2:2 has no profile of its own, Main 4:2:2 10 covers it.
 inline auto decodeProfile(int chroma_format_idc, int bit_depth) -> GUID {
   switch (chroma_format_idc) {
-    case 2: return bit_depth <= 10 ? D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10_422 : D3D11_DECODER_PROFILE_HEVC_VLD_MAIN12_422;
+    case 2: return bit_depth <= 10 ? dx_compat::DECODER_PROFILE_HEVC_VLD_MAIN10_422 : dx_compat::DECODER_PROFILE_HEVC_VLD_MAIN12_422;
     case 3:
-      return bit_depth <= 8    ? D3D11_DECODER_PROFILE_HEVC_VLD_MAIN_444
-             : bit_depth <= 10 ? D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10_444
-                               : D3D11_DECODER_PROFILE_HEVC_VLD_MAIN12_444;
+      return bit_depth <= 8    ? dx_compat::DECODER_PROFILE_HEVC_VLD_MAIN_444
+             : bit_depth <= 10 ? dx_compat::DECODER_PROFILE_HEVC_VLD_MAIN10_444
+                               : dx_compat::DECODER_PROFILE_HEVC_VLD_MAIN12_444;
     default: return bit_depth > 8 ? D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10 : D3D11_DECODER_PROFILE_HEVC_VLD_MAIN;
   }
 }
