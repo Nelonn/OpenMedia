@@ -2,9 +2,10 @@
 
 #include <charconv>
 #if defined(__APPLE__)
-#include <xlocale.h>
 #include <cctype>
 #include <cerrno>
+#include <cstdlib>
+#include <xlocale.h>
 #endif
 #include <cstdint>
 #include <cstring>
