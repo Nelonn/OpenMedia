@@ -16,6 +16,7 @@ option(OPENMEDIA_FFMPEG "FFmpeg" ${LINUX})
 
 # Container
 option(OPENMEDIA_MATROSKA "MKV/MKA/WEBM" ON)
+option(OPENMEDIA_STREAMING "HLS/DASH" ON)
 
 # Audio
 option(OPENMEDIA_FDK_AAC "FDK-AAC" OFF) # patent
@@ -26,6 +27,7 @@ option(OPENMEDIA_OPUS "OPUS" ON)
 option(OPENMEDIA_VORBIS "VORBIS" ON)
 option(OPENMEDIA_WAV "WAV" ON)
 option(OPENMEDIA_MP3 "MP3" ON)
+option(OPENMEDIA_AC3 "AC-3 / E-AC-3" ON)
 
 # Image
 option(OPENMEDIA_BMP "BMP" ON)
@@ -39,14 +41,11 @@ option(OPENMEDIA_TGA "TGA" ON)
 option(OPENMEDIA_DDS "DDS" ON)
 option(OPENMEDIA_HDR "HDR" ON)
 option(OPENMEDIA_DNG "DNG" ON)
-option(OPENMEDIA_AVIF "AVIF" ON)
 
 # Software Video (royalty)
 option(OPENMEDIA_DAV1D "dav1d (AV1 decoder)" ON) # royalty-free
 option(OPENMEDIA_VPX "libvpx (VP8 / VP9)" ON) # royalty-free
 option(OPENMEDIA_OPENH264 "OpenH264 (H264 Baseline)" ON) # royalty-free if using prebuilt dll
-option(OPENMEDIA_VVDEC "VVDEC (VVC decoder)" OFF)
-option(OPENMEDIA_VVENC "VVENC (VVC encoder)" OFF)
 option(OPENMEDIA_XEVD "XEVD (EVC decoder)" OFF)
 option(OPENMEDIA_XEVE "XEVE (EVC encoder)" OFF)
 

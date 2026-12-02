@@ -1,9 +1,12 @@
 #include "avcodec.hpp"
+#include <algorithm>
 #include <cstring>
+#include <string_view>
 #include <memory>
 #include <openmedia/codec_api.hpp>
 #include <openmedia/codec_registry.hpp>
 #include <vector>
+#include <format>
 #include <codecs.hpp>
 
 namespace openmedia {
@@ -53,6 +56,8 @@ auto LibAVCodec::load() -> bool {
   avcodec_get_type = library_.getProcAddress<PFN<AVMediaType(AVCodecID)>>("avcodec_get_type");
   avcodec_get_name = library_.getProcAddress<PFN<const char*(AVCodecID)>>("avcodec_get_name");
   av_codec_iterate = library_.getProcAddress<PFN<const AVCodec*(void**)>>("av_codec_iterate");
+  av_codec_is_decoder = library_.getProcAddress<PFN<int(const AVCodec*)>>("av_codec_is_decoder");
+  av_codec_is_encoder = library_.getProcAddress<PFN<int(const AVCodec*)>>("av_codec_is_encoder");
   av_packet_alloc = library_.getProcAddress<PFN<AVPacket*()>>("av_packet_alloc");
   av_packet_free = library_.getProcAddress<PFN<void(AVPacket**)>>("av_packet_free");
   av_packet_unref = library_.getProcAddress<PFN<void(AVPacket*)>>("av_packet_unref");
@@ -80,25 +85,25 @@ auto LibAVCodec::isLoaded() const -> bool {
   return loaded_;
 }
 
-template <>
+template<>
 void AVDeleter<::AVCodecContext>::operator()(::AVCodecContext* ptr) const {
   if (ptr) LibAVCodec::getInstance().avcodec_free_context(&ptr);
 }
 
-template <>
+template<>
 void AVDeleter<::AVPacket>::operator()(::AVPacket* ptr) const {
   if (ptr) LibAVCodec::getInstance().av_packet_free(&ptr);
 }
 
-template <>
+template<>
 void AVDeleter<::AVCodecParserContext>::operator()(::AVCodecParserContext* ptr) const {
   if (ptr) LibAVCodec::getInstance().av_parser_close(ptr);
 }
 
 class FFmpegDecoder final : public Decoder {
 public:
-  explicit FFmpegDecoder(AVCodecID codec_id)
-      : av_codec_id_(codec_id) {}
+  explicit FFmpegDecoder(const AVCodec* codec)
+      : av_codec_(codec) {}
 
   ~FFmpegDecoder() override {
     release();
@@ -119,7 +124,7 @@ public:
       }
     }
 
-    const AVCodec* codec = codec_loader.avcodec_find_decoder(av_codec_id_);
+    const AVCodec* codec = av_codec_;
     if (!codec) {
       return OM_CODEC_NOT_SUPPORTED;
     }
@@ -193,11 +198,11 @@ public:
     DecodingInfo info;
     info.media_type = (codec_ctx_->codec_type == AVMEDIA_TYPE_VIDEO)
                           ? OM_MEDIA_VIDEO
-                          : (codec_ctx_->codec_type == AVMEDIA_TYPE_AUDIO) ? OM_MEDIA_AUDIO
-                                                                           : OM_MEDIA_NONE;
+                      : (codec_ctx_->codec_type == AVMEDIA_TYPE_AUDIO) ? OM_MEDIA_AUDIO
+                                                                       : OM_MEDIA_NONE;
 
     if (info.media_type == OM_MEDIA_VIDEO) {
-      info.video_format = VideoFormat{
+      info.video_format = VideoFormat {
           .format = avPixelFormatToOmPixelFormat(codec_ctx_->pix_fmt),
           .width = static_cast<uint32_t>(codec_ctx_->width),
           .height = static_cast<uint32_t>(codec_ctx_->height),
@@ -208,7 +213,7 @@ public:
       };
     } else if (info.media_type == OM_MEDIA_AUDIO) {
       auto& util = LibAVUtil::getInstance();
-      info.audio_format = AudioFormat{
+      info.audio_format = AudioFormat {
           .sample_format = avSampleFormatToOmSampleFormat(codec_ctx_->sample_fmt),
           .bits_per_sample = static_cast<uint8_t>(codec_ctx_->bits_per_coded_sample),
           .sample_rate = static_cast<uint32_t>(codec_ctx_->sample_rate),
@@ -231,22 +236,29 @@ public:
 
     std::vector<Frame> frames;
 
-    auto pkt_data = packet.bytes;
-    int ret = codec_loader.av_new_packet(packet_.get(), static_cast<int>(pkt_data.size()));
-    if (ret < 0) {
-      return Err(avErrorToOmError(ret));
-    }
-    memcpy(packet_->data, pkt_data.data(), pkt_data.size());
-    packet_->pts = packet.pts;
-    packet_->dts = packet.dts;
-    packet_->stream_index = packet.stream_index;
+    int ret = 0;
+    if (packet.bytes.empty()) {
+      // An empty AVPacket is rejected; only a null one starts the drain, without which
+      // the pictures still held for reordering are lost at the end of the stream.
+      ret = codec_loader.avcodec_send_packet(codec_ctx_.get(), nullptr);
+      if (ret < 0 && ret != AVERROR_EOF) return Err(avErrorToOmError(ret));
+    } else {
+      auto pkt_data = packet.bytes;
+      ret = codec_loader.av_new_packet(packet_.get(), static_cast<int>(pkt_data.size()));
+      if (ret < 0) {
+        return Err(avErrorToOmError(ret));
+      }
+      memcpy(packet_->data, pkt_data.data(), pkt_data.size());
+      packet_->pts = packet.pts;
+      packet_->dts = packet.dts;
+      packet_->stream_index = packet.stream_index;
 
-    ret = codec_loader.avcodec_send_packet(codec_ctx_.get(), packet_.get());
-    if (ret < 0) {
+      ret = codec_loader.avcodec_send_packet(codec_ctx_.get(), packet_.get());
       codec_loader.av_packet_unref(packet_.get());
-      return Err(avErrorToOmError(ret));
+      if (ret < 0) {
+        return Err(avErrorToOmError(ret));
+      }
     }
-    codec_loader.av_packet_unref(packet_.get());
 
     while (true) {
       int ret = codec_loader.avcodec_receive_frame(codec_ctx_.get(), frame_.get());
@@ -288,7 +300,6 @@ private:
     frame.dts = (av_frame->pkt_dts != AV_NOPTS_VALUE) ? static_cast<uint64_t>(av_frame->pkt_dts) : 0;
 
     if (media_type == AVMEDIA_TYPE_VIDEO) {
-      // Video frame conversion
       Picture picture;
       picture.format = avPixelFormatToOmPixelFormat(static_cast<AVPixelFormat>(av_frame->format));
       picture.width = static_cast<uint32_t>(av_frame->width);
@@ -364,32 +375,19 @@ private:
       size_t total_samples = static_cast<size_t>(av_frame->nb_samples) * av_frame->ch_layout.nb_channels;
       size_t buffer_size = total_samples * static_cast<size_t>(bytes_per_sample);
 
-      if (buffer_size > 0) {
-        samples.buffer = BufferPool::getInstance().get(buffer_size);
+      if (buffer_size > 0 && samples.buffer && samples.buffer->bytes().size() >= buffer_size) {
         uint8_t* dst_ptr = samples.buffer->bytes().data();
 
         if (samples.format.planar) {
           size_t plane_samples = static_cast<size_t>(av_frame->nb_samples) * bytes_per_sample;
           for (int i = 0; i < av_frame->ch_layout.nb_channels && i < 8; ++i) {
             if (av_frame->data[i]) {
-              std::memcpy(dst_ptr + i * plane_samples, av_frame->data[i], plane_samples);
+              memcpy(dst_ptr + i * plane_samples, av_frame->data[i], plane_samples);
               samples.planes.setData(i, dst_ptr + i * plane_samples, static_cast<uint32_t>(plane_samples));
             }
           }
-        } else {
-          size_t frame_samples = static_cast<size_t>(av_frame->nb_samples) * bytes_per_sample;
-          size_t channel_step = static_cast<size_t>(bytes_per_sample);
-
-          for (int i = 0; i < av_frame->ch_layout.nb_channels && i < 8; ++i) {
-            if (av_frame->data[0]) {
-              uint8_t* src = av_frame->data[0] + i * channel_step;
-              uint8_t* dst = dst_ptr + i * frame_samples;
-              for (int s = 0; s < av_frame->nb_samples; ++s) {
-                std::memcpy(dst + s * channel_step, src + s * av_frame->ch_layout.nb_channels * channel_step, channel_step);
-              }
-              samples.planes.setData(i, dst, static_cast<uint32_t>(frame_samples));
-            }
-          }
+        } else if (av_frame->data[0]) {
+          memcpy(dst_ptr, av_frame->data[0], buffer_size);
         }
       }
 
@@ -406,7 +404,7 @@ private:
     initialized_ = false;
   }
 
-  AVCodecID av_codec_id_;
+  const AVCodec* av_codec_;
   AVPtr<AVCodecContext> codec_ctx_;
   AVPtr<AVFrame> frame_;
   AVPtr<AVPacket> packet_;
@@ -415,14 +413,16 @@ private:
 
 class FFmpegEncoder final : public Encoder {
 public:
-  explicit FFmpegEncoder(AVCodecID codec_id)
-      : av_codec_id_(codec_id) {}
+  explicit FFmpegEncoder(const AVCodec* codec)
+      : av_codec_(codec) {}
 
   ~FFmpegEncoder() override {
     release();
   }
 
   auto configure(const EncoderOptions& options) -> OMError override {
+    force_keyframe_ = false;
+    is_video_ = options.format.type == OM_MEDIA_VIDEO;
     auto& codec_loader = LibAVCodec::getInstance();
     auto& util_loader = LibAVUtil::getInstance();
 
@@ -437,7 +437,7 @@ public:
       }
     }
 
-    const AVCodec* codec = codec_loader.avcodec_find_encoder(av_codec_id_);
+    const AVCodec* codec = av_codec_;
     if (!codec) {
       return OM_CODEC_NOT_SUPPORTED;
     }
@@ -494,7 +494,8 @@ public:
         } else if constexpr (std::is_same_v<T, AbrParams>) {
           codec_ctx_->bit_rate = p.target_bitrate;
         }
-      }, rc.params);
+      },
+                 rc.params);
     };
 
     apply_rc(options.rate_control);
@@ -547,6 +548,10 @@ public:
         av_frame->width = static_cast<int>(pic.width);
         av_frame->height = static_cast<int>(pic.height);
         av_frame->pts = static_cast<int64_t>(frame.pts);
+        if (force_keyframe_) {
+          av_frame->pict_type = AV_PICTURE_TYPE_I;
+          av_frame->flags |= AV_FRAME_FLAG_KEY;
+        }
         av_frame->colorspace = omColorSpaceToAvColorSpace(pic.color_space);
         av_frame->color_trc = omColorTransferToAvTransfer(pic.transfer_char);
         av_frame->color_primaries = omColorPrimariesToAvPrimaries(pic.color_primaries);
@@ -573,7 +578,6 @@ public:
             auto* cll = reinterpret_cast<AVContentLightMetadata*>(sd->data);
             cll->MaxCLL = pic.content_light_level.max_content_light_level;
             cll->MaxFALL = pic.content_light_level.max_pic_average_light_level;
-
           }
         }
 
@@ -604,6 +608,7 @@ public:
     if (ret < 0) {
       return Err(avErrorToOmError(ret));
     }
+    if (av_frame && std::holds_alternative<Picture>(frame.data)) force_keyframe_ = false;
 
     while (true) {
       ret = codec_loader.avcodec_receive_packet(codec_ctx_.get(), packet_.get());
@@ -616,7 +621,7 @@ public:
 
       Packet pkt;
       pkt.allocate(static_cast<size_t>(packet_->size));
-      std::memcpy(pkt.bytes.data(), packet_->data, packet_->size);
+      memcpy(pkt.bytes.data(), packet_->data, packet_->size);
       pkt.pts = packet_->pts;
       pkt.dts = packet_->dts;
       pkt.duration = packet_->duration;
@@ -648,8 +653,16 @@ public:
       } else if constexpr (std::is_same_v<T, AbrParams>) {
         codec_ctx_->bit_rate = p.target_bitrate;
       }
-    }, rc.params);
+    },
+               rc.params);
 
+    return OM_SUCCESS;
+  }
+
+  auto requestKeyframe() -> OMError override {
+    if (!initialized_ || !codec_ctx_) return OM_COMMON_NOT_INITIALIZED;
+    if (!is_video_) return OM_COMMON_NOT_SUPPORTED;
+    force_keyframe_ = true;
     return OM_SUCCESS;
   }
 
@@ -664,50 +677,46 @@ private:
     initialized_ = false;
   }
 
-  AVCodecID av_codec_id_;
+  const AVCodec* av_codec_;
   AVPtr<AVCodecContext> codec_ctx_;
   AVPtr<AVPacket> packet_;
   VideoFormat configured_video_format_ = {};
   AVDictionary* options_dict_ = nullptr;
   bool initialized_ = false;
+  bool is_video_ = false;
+  bool force_keyframe_ = false;
 };
 
-static auto avCodecIdToOmCodecId(AVCodecID id) -> OMCodecId {
-  switch (id) {
-    case AV_CODEC_ID_H264: return OM_CODEC_H264;
-    case AV_CODEC_ID_HEVC: return OM_CODEC_H265;
-    case AV_CODEC_ID_VVC: return OM_CODEC_H266;
-    case AV_CODEC_ID_EVC: return OM_CODEC_EVC;
-    case AV_CODEC_ID_VP8: return OM_CODEC_VP8;
-    case AV_CODEC_ID_VP9: return OM_CODEC_VP9;
-    case AV_CODEC_ID_AV1: return OM_CODEC_AV1;
-    case AV_CODEC_ID_MPEG4: return OM_CODEC_MPEG4;
-    case AV_CODEC_ID_PRORES: return OM_CODEC_PRORES;
-    case AV_CODEC_ID_AAC: return OM_CODEC_AAC;
-    case AV_CODEC_ID_MP3: return OM_CODEC_MP3;
-    case AV_CODEC_ID_OPUS: return OM_CODEC_OPUS;
-    case AV_CODEC_ID_VORBIS: return OM_CODEC_VORBIS;
-    case AV_CODEC_ID_FLAC: return OM_CODEC_FLAC;
-    case AV_CODEC_ID_PCM_S16LE: return OM_CODEC_PCM_S16LE;
-    case AV_CODEC_ID_PCM_F32LE: return OM_CODEC_PCM_F32LE;
-    case AV_CODEC_ID_ALAC: return OM_CODEC_ALAC;
-    case AV_CODEC_ID_AC3: return OM_CODEC_AC3;
-    case AV_CODEC_ID_EAC3: return OM_CODEC_EAC3;
-    case AV_CODEC_ID_MJPEG: return OM_CODEC_JPEG;
-    case AV_CODEC_ID_PNG: return OM_CODEC_PNG;
-    case AV_CODEC_ID_WEBP: return OM_CODEC_WEBP;
-    case AV_CODEC_ID_BMP: return OM_CODEC_BMP;
-    case AV_CODEC_ID_TIFF: return OM_CODEC_TIFF;
-    case AV_CODEC_ID_GIF: return OM_CODEC_GIF;
-    case AV_CODEC_ID_TARGA: return OM_CODEC_TGA;
-    default: return OM_CODEC_NONE;
+// Minimal bump allocator for strings. Blocks are never moved or freed until
+// destruction, so returned string_views stay valid forever.
+class StringArena {
+public:
+  auto concat(std::string_view a, std::string_view b = {}) -> std::string_view {
+    const size_t size = a.size() + b.size();
+    if (size > left_) {
+      const size_t block_size = std::max(size, BLOCK_SIZE);
+      blocks_.push_back(std::make_unique_for_overwrite<char[]>(block_size));
+      cur_ = blocks_.back().get();
+      left_ = block_size;
+    }
+    char* out = cur_;
+    memcpy(out, a.data(), a.size());
+    memcpy(out + a.size(), b.data(), b.size());
+    cur_ += size;
+    left_ -= size;
+    return {out, size};
   }
-}
+
+private:
+  static constexpr size_t BLOCK_SIZE = 4096;
+  std::vector<std::unique_ptr<char[]>> blocks_;
+  char* cur_ = nullptr;
+  size_t left_ = 0;
+};
 
 struct DynamicFFmpegDescriptors {
   std::vector<std::unique_ptr<CodecDescriptor>> descriptors;
-  std::vector<std::string> names;
-  std::vector<std::string> long_names;
+  StringArena strings;
 };
 
 static DynamicFFmpegDescriptors FFMPEG_DESCRIPTORS;
@@ -715,6 +724,10 @@ static DynamicFFmpegDescriptors FFMPEG_DESCRIPTORS;
 void registerFFmpegCodecs(CodecRegistry* registry) noexcept {
   auto& loader = LibAVCodec::getInstance();
   if (!loader.load()) return;
+  if (!loader.av_codec_iterate || !loader.av_codec_is_decoder ||
+      !loader.av_codec_is_encoder) {
+    return;
+  }
 
   void* opaque = nullptr;
   while (const AVCodec* codec = loader.av_codec_iterate(&opaque)) {
@@ -729,41 +742,36 @@ void registerFFmpegCodecs(CodecRegistry* registry) noexcept {
         om_id == OM_CODEC_TGA) {
       desc->type = OM_MEDIA_IMAGE;
     } else {
-      desc->type = (codec->type == AVMEDIA_TYPE_VIDEO) ? OM_MEDIA_VIDEO :
-                   (codec->type == AVMEDIA_TYPE_AUDIO) ? OM_MEDIA_AUDIO :
-                   (codec->type == AVMEDIA_TYPE_SUBTITLE) ? OM_MEDIA_SUBTITLE : OM_MEDIA_NONE;
+      desc->type = (codec->type == AVMEDIA_TYPE_VIDEO) ? OM_MEDIA_VIDEO : (codec->type == AVMEDIA_TYPE_AUDIO)  ? OM_MEDIA_AUDIO
+                                                                      : (codec->type == AVMEDIA_TYPE_SUBTITLE) ? OM_MEDIA_SUBTITLE
+                                                                                                               : OM_MEDIA_NONE;
     }
-    
+
     if (desc->type == OM_MEDIA_NONE) continue;
 
-    std::string name = "ffmpeg_";
-    name += codec->name;
-    FFMPEG_DESCRIPTORS.names.push_back(std::move(name));
-    desc->name = FFMPEG_DESCRIPTORS.names.back();
-
+    desc->name = FFMPEG_DESCRIPTORS.strings.concat("ffmpeg_", codec->name);
     if (codec->long_name) {
-      std::string long_name = codec->long_name;
-      long_name += " (FFmpeg)";
-      FFMPEG_DESCRIPTORS.long_names.push_back(std::move(long_name));
-      desc->long_name = FFMPEG_DESCRIPTORS.long_names.back();
+      desc->long_name = FFMPEG_DESCRIPTORS.strings.concat(codec->long_name, " (FFmpeg)");
     }
 
     desc->vendor = "FFmpeg";
-    
-    if (loader.avcodec_find_decoder(codec->id)) {
-      AVCodecID av_id = codec->id;
-      desc->decoder_factory = [av_id] {
-        return std::make_unique<FFmpegDecoder>(av_id);
+
+    // av_codec_iterate yields each implementation ("vvc", "libvvenc"), so a descriptor opens
+    // exactly its own AVCodec rather than the id's default.
+    if (loader.av_codec_is_decoder(codec)) {
+      desc->decoder_factory = [codec] {
+        return std::make_unique<FFmpegDecoder>(codec);
       };
     }
 
-    if (loader.avcodec_find_encoder(codec->id)) {
-      AVCodecID av_id = codec->id;
-      desc->encoder_factory = [av_id] {
-        return std::make_unique<FFmpegEncoder>(av_id);
+    if (loader.av_codec_is_encoder(codec)) {
+      desc->encoder_factory = [codec] {
+        return std::make_unique<FFmpegEncoder>(codec);
       };
     }
-    
+
+    if (!desc->decoder_factory && !desc->encoder_factory) continue;
+
     registry->registerCodec(desc.get());
     FFMPEG_DESCRIPTORS.descriptors.push_back(std::move(desc));
   }

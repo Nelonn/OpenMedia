@@ -134,6 +134,10 @@ void registerBuiltInCodecs(CodecRegistry* registry) noexcept {
   registry->registerCodec(&CODEC_AUDIO_TOOLBOX_AC3);
   registry->registerCodec(&CODEC_AUDIO_TOOLBOX_EAC3);
 #endif
+#if defined(OPENMEDIA_AC3)
+  registry->registerCodec(&CODEC_AC3);
+  registry->registerCodec(&CODEC_EAC3);
+#endif
 
   // Video - Software
 #if defined(OPENMEDIA_DAV1D)
@@ -146,20 +150,11 @@ void registerBuiltInCodecs(CodecRegistry* registry) noexcept {
 #if defined(OPENMEDIA_OPENH264)
   registry->registerCodec(&CODEC_OPENH264);
 #endif
-#if defined(OPENMEDIA_VVDEC)
-  registry->registerCodec(&CODEC_VVDEC);
-#endif
 #if defined(OPENMEDIA_XEVD)
   registry->registerCodec(&CODEC_XEVD);
 #endif
 #if defined(OPENMEDIA_XEVE)
   registry->registerCodec(&CODEC_XEVE);
-#endif
-
-#if defined(_WIN32)
-  //registry->registerCodec(&CODEC_WMF_VIDEO_H264);
-  //registry->registerCodec(&CODEC_WMF_VIDEO_H265);
-  //registry->registerCodec(&CODEC_WMF_VIDEO_AV1);
 #endif
 
 #if defined(__APPLE__)
@@ -178,7 +173,11 @@ void registerBuiltInCodecs(CodecRegistry* registry) noexcept {
 #if defined(OPENMEDIA_DX11_VIDEO)
   registry->registerCodec(&CODEC_DX11_H264);
   registry->registerCodec(&CODEC_DX11_H265);
+  registry->registerCodec(&CODEC_DX11_AV1);
+  registry->registerCodec(&CODEC_DX11_VP9);
   registry->registerCodec(&CODEC_DX11_ENC_H264);
+  registry->registerCodec(&CODEC_DX11_ENC_H265);
+  registry->registerCodec(&CODEC_DX11_ENC_AV1);
 #endif
 
   // Video - DirectX12
@@ -209,8 +208,8 @@ void registerBuiltInCodecs(CodecRegistry* registry) noexcept {
 #if defined(OPENMEDIA_VULKAN)
   registry->registerCodec(&CODEC_VULKAN_H264);
   registry->registerCodec(&CODEC_VULKAN_H265);
-  //registry->registerCodec(&CODEC_VULKAN_AV1);
-  //registry->registerCodec(&CODEC_VULKAN_VP9);
+  registry->registerCodec(&CODEC_VULKAN_AV1);
+  registry->registerCodec(&CODEC_VULKAN_VP9);
 #endif
 
 #if defined(OPENMEDIA_NVIDIA)

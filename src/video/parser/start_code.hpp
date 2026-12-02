@@ -31,6 +31,9 @@ private:
   FindFn find_ = nullptr;
 };
 
+// Bytes consumed: just past the 0x01 on a hit, else `size`. `bit_buffer` carries a split start
+// code across calls. All versions must agree with nextStartCodeC byte for byte: AVX2 and
+// AVX-512 byte aligns work in 128-bit lanes, so reaching past one needs a lane crossing step.
 auto nextStartCodeC(const uint8_t* data, size_t size, uint32_t& bit_buffer, bool& found_start_code) -> size_t;
 auto nextStartCodeSSSE3(const uint8_t* data, size_t size, uint32_t& bit_buffer, bool& found_start_code) -> size_t;
 auto nextStartCodeAVX2(const uint8_t* data, size_t size, uint32_t& bit_buffer, bool& found_start_code) -> size_t;

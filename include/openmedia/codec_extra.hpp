@@ -13,6 +13,28 @@ constexpr Key CODEC_DEC_LOW_DELAY = "low_delay";
 // bool - Apply film grain synthesis on output frames (default true)
 constexpr Key CODEC_DEC_APPLY_FILM_GRAIN = "apply_film_grain";
 
+// Video encoders
+// int32 - Speed/quality trade-off as a 1-7 scale: 1 is the fastest, 7 spends
+// the most on the picture for the same bitrate, 4 is the middle. Absent leaves
+// each encoder on the default it had before this key existed, which is at or
+// below the middle. Each encoder maps the scale onto its own presets, so one
+// step is not the same amount of work everywhere; what holds across them is
+// the direction. The scale never buys quality with delay: an encoder asked for
+// low_latency still returns a frame per frame at every step, which is what
+// lets a real-time sender on a discrete GPU spend the headroom it has on the
+// picture
+constexpr Key CODEC_ENC_PRESET = "preset";
+// int64 - Largest coded frame, in bytes, that the encoder's rate control may
+// produce; 0 or absent for no cap beyond what the rate control does anyway. A
+// real-time sender uses it to bound how long one frame (a key frame most of
+// all) holds the link. Encoders without such a control ignore it (VA-API: where
+// the driver reports VAConfigAttribMaxFrameSize).
+constexpr Key CODEC_ENC_MAX_FRAME_SIZE = "max_frame_size";
+
+// VideoToolbox encoder: refuse a software component when the requested profile
+// is unavailable in hardware. Native CVPixelBuffer input works with either.
+constexpr Key VIDEOTOOLBOX_ENC_REQUIRE_HARDWARE = "videotoolbox.require_hardware";
+
 // dav1d
 // int32 - Max frame delay (0 = auto, 1 = low latency). Overrides low_delay
 constexpr Key DAV1D_DEC_MAX_FRAME_DELAY = "dav1d.max_frame_delay";
@@ -22,6 +44,11 @@ constexpr Key DAV1D_DEC_OPERATING_POINT = "dav1d.operating_point";
 constexpr Key DAV1D_DEC_ALL_LAYERS = "dav1d.all_layers";
 // int32 - Max frame size in pixels (0 = unlimited)
 constexpr Key DAV1D_DEC_FRAME_SIZE_LIMIT = "dav1d.frame_size_limit";
+
+// AC-3 / E-AC-3
+// float - Dynamic range control scale: 0 ignores the transmitted gain words,
+// 1 applies them as transmitted (default)
+constexpr Key AC3_DEC_DRC_SCALE = "ac3.drc_scale";
 
 // int32 - Encoding application mode (VOIP(2048)/AUDIO(2049)/RESTRICTED_LOWDELAY(2051))
 constexpr Key OPUS_ENC_APPLICATION = "opus.application";
@@ -51,6 +78,12 @@ constexpr Key OPUS_ENC_LSB_DEPTH = "opus.lsb_depth";
 constexpr Key OPUS_ENC_LOOKAHEAD = "opus.lookahead";
 // int32 - Mapping family (0, 1, or 255)
 constexpr Key OPUS_ENC_MAPPING_FAMILY = "opus.mapping_family";
+
+// VA-API
+// int32 - Encoder speed/quality trade-off: 1 is the best quality, larger values
+// are faster, up to what the driver reports (VAConfigAttribEncQualityRange).
+// Absent or 0 = driver default
+constexpr Key VAAPI_ENC_QUALITY_LEVEL = "vaapi.quality_level";
 
 // OpenH264
 // int32 - Usage type (0: camera, 1: screen)
@@ -153,5 +186,87 @@ constexpr Key OPENH264_ENC_ASPECT_RATIO = "openh264.aspect_ratio";
 constexpr Key OPENH264_ENC_ASPECT_RATIO_EXT_WIDTH = "openh264.aspect_ratio_ext_width";
 // int32 - Extended SAR height (used when aspect_ratio is 255)
 constexpr Key OPENH264_ENC_ASPECT_RATIO_EXT_HEIGHT = "openh264.aspect_ratio_ext_height";
+
+// WebP
+// bool - Lossless compression (default false)
+constexpr Key WEBP_ENC_LOSSLESS = "webp.lossless";
+// float - Quality factor 0-100. Lossy: 0 is the smallest file, 100 the best
+// picture. Lossless: the effort spent compressing, 0 fastest to 100 smallest.
+// Overrides the rate control quality when present
+constexpr Key WEBP_ENC_QUALITY = "webp.quality";
+// int32 - Lossless preset level (0 fastest .. 9 smallest). Implies lossless and
+// overrides quality and method
+constexpr Key WEBP_ENC_LOSSLESS_PRESET = "webp.lossless_preset";
+// int32 - Source-type preset (0=default, 1=picture, 2=photo, 3=drawing, 4=icon, 5=text)
+constexpr Key WEBP_ENC_PRESET = "webp.preset";
+// int32 - Compression method, speed/size trade-off (0 fast .. 6 slower-better)
+constexpr Key WEBP_ENC_METHOD = "webp.method";
+// int32 - Image hint, lossless only (0=default, 1=picture, 2=photo, 3=graph)
+constexpr Key WEBP_ENC_IMAGE_HINT = "webp.image_hint";
+// int32 - Near-lossless quality (0 = max loss, 100 = off). Lossless only
+constexpr Key WEBP_ENC_NEAR_LOSSLESS = "webp.near_lossless";
+// bool - Preserve the exact RGB values of fully transparent pixels
+constexpr Key WEBP_ENC_EXACT = "webp.exact";
+// int32 - Desired output size in bytes (0 = off). Takes precedence over quality
+constexpr Key WEBP_ENC_TARGET_SIZE = "webp.target_size";
+// float - Minimal distortion to try to achieve in dB (0 = off). Takes
+// precedence over target_size
+constexpr Key WEBP_ENC_TARGET_PSNR = "webp.target_psnr";
+// int32 - Alpha plane compression (0 = none, 1 = WebP lossless)
+constexpr Key WEBP_ENC_ALPHA_COMPRESSION = "webp.alpha_compression";
+// int32 - Alpha predictive filtering (0 = none, 1 = fast, 2 = best)
+constexpr Key WEBP_ENC_ALPHA_FILTERING = "webp.alpha_filtering";
+// int32 - Alpha quality (0 smallest .. 100 lossless)
+constexpr Key WEBP_ENC_ALPHA_QUALITY = "webp.alpha_quality";
+// int32 - Number of segments to use (1-4)
+constexpr Key WEBP_ENC_SEGMENTS = "webp.segments";
+// int32 - Spatial noise shaping strength (0 = off .. 100 = maximum)
+constexpr Key WEBP_ENC_SNS_STRENGTH = "webp.sns_strength";
+// int32 - Deblocking filter strength (0 = off .. 100 = strongest)
+constexpr Key WEBP_ENC_FILTER_STRENGTH = "webp.filter_strength";
+// int32 - Filter sharpness (0 = off .. 7 = least sharp)
+constexpr Key WEBP_ENC_FILTER_SHARPNESS = "webp.filter_sharpness";
+// int32 - Filter type (0 = simple, 1 = strong)
+constexpr Key WEBP_ENC_FILTER_TYPE = "webp.filter_type";
+// bool - Auto-adjust the filter strength
+constexpr Key WEBP_ENC_AUTOFILTER = "webp.autofilter";
+// int32 - Number of entropy-analysis passes (1-10)
+constexpr Key WEBP_ENC_PASS = "webp.pass";
+// int32 - Preprocessing filter (0 = none, 1 = segment-smooth, 2 = pseudo-random dithering)
+constexpr Key WEBP_ENC_PREPROCESSING = "webp.preprocessing";
+// int32 - log2 of the token partition count (0-3)
+constexpr Key WEBP_ENC_PARTITIONS = "webp.partitions";
+// int32 - Quality degradation allowed to fit the 512k partition-0 limit (0-100)
+constexpr Key WEBP_ENC_PARTITION_LIMIT = "webp.partition_limit";
+// bool - Remap the parameters to match the size JPEG would have produced
+constexpr Key WEBP_ENC_EMULATE_JPEG_SIZE = "webp.emulate_jpeg_size";
+// bool - Reduce memory usage at the cost of CPU time
+constexpr Key WEBP_ENC_LOW_MEMORY = "webp.low_memory";
+// bool - Use the sharp (and slow) RGB->YUV conversion
+constexpr Key WEBP_ENC_SHARP_YUV = "webp.sharp_yuv";
+// int32 - Minimum permissible quality factor (0-100)
+constexpr Key WEBP_ENC_QMIN = "webp.qmin";
+// int32 - Maximum permissible quality factor (0-100)
+constexpr Key WEBP_ENC_QMAX = "webp.qmax";
+
+// PNG
+// int32 - zlib compression level (0 = stored, 1 fastest .. 9 smallest)
+constexpr Key PNG_ENC_COMPRESSION_LEVEL = "png.compression_level";
+// int32 - zlib strategy (0 = default, 1 = filtered, 2 = Huffman only, 3 = RLE, 4 = fixed)
+constexpr Key PNG_ENC_COMPRESSION_STRATEGY = "png.compression_strategy";
+// int32 - zlib memory level (1-9)
+constexpr Key PNG_ENC_COMPRESSION_MEM_LEVEL = "png.compression_mem_level";
+// int32 - zlib window size in bits (8-15)
+constexpr Key PNG_ENC_COMPRESSION_WINDOW_BITS = "png.compression_window_bits";
+// int32 - Row filters libpng may choose between, as ORed PNG_FILTER_* bits:
+// 0x00 none, 0x08 None, 0x10 Sub, 0x20 Up, 0x40 Avg, 0x80 Paeth, 0xF8 all
+constexpr Key PNG_ENC_FILTERS = "png.filters";
+// bool - Write the image interlaced (Adam7)
+constexpr Key PNG_ENC_INTERLACE = "png.interlace";
+// bool - Discard the alpha channel and write RGB instead of RGBA
+constexpr Key PNG_ENC_STRIP_ALPHA = "png.strip_alpha";
+// bool - Describe colour with cICP/mDCV/cLLI when the picture carries something
+// sRGB cannot express, such as PQ, HLG, BT.2020 or DCI-P3 (default true)
+constexpr Key PNG_ENC_COLOR_CHUNKS = "png.color_chunks";
 
 } // namespace openmedia

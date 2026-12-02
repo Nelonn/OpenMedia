@@ -2,11 +2,15 @@
 #include <algorithm>
 #include <cstring>
 #include <codecs.hpp>
+#include <image/png_common.hpp>
+#include <openmedia/codec_extra.hpp>
 #include <openmedia/video.hpp>
 #include <vector>
 #include <util/io_util.hpp>
 
 namespace openmedia {
+
+static void png_warning_handler(png_structp png, png_const_charp message) {}
 
 struct PNGReadStruct {
   const uint8_t* data = nullptr;
@@ -32,30 +36,16 @@ class PNGDecoder final : public Decoder {
     read_struct->offset += length;
   }
 
-  static auto get_pixel_format(png_byte bit_depth, png_byte color_type) -> OMPixelFormat {
-    if (bit_depth == 8) {
-      switch (color_type) {
-        case PNG_COLOR_TYPE_GRAY: return OM_FORMAT_GRAY8;
-        case PNG_COLOR_TYPE_RGB: return OM_FORMAT_R8G8B8A8;
-        case PNG_COLOR_TYPE_RGBA: return OM_FORMAT_R8G8B8A8;
-        case PNG_COLOR_TYPE_GRAY_ALPHA: return OM_FORMAT_GRAY8;
-        default: return OM_FORMAT_R8G8B8A8;
-      }
-    } else if (bit_depth == 16) {
-      switch (color_type) {
-        case PNG_COLOR_TYPE_GRAY: return OM_FORMAT_GRAY16;
-        case PNG_COLOR_TYPE_RGB: return OM_FORMAT_RGBA64;
-        case PNG_COLOR_TYPE_RGBA: return OM_FORMAT_RGBA64;
-        case PNG_COLOR_TYPE_GRAY_ALPHA: return OM_FORMAT_GRAY16;
-        default: return OM_FORMAT_RGBA64;
-      }
-    }
-    return OM_FORMAT_R8G8B8A8;
+  // The decoded layout after the transforms set up in decode(): gray stays one channel, anything
+  // else becomes RGBA; 16-bit samples stay 16-bit (native byte order), the rest is 8-bit.
+  static auto get_pixel_format(png_byte bit_depth, bool gray) -> OMPixelFormat {
+    if (bit_depth == 16) return gray ? OM_FORMAT_GRAY16 : OM_FORMAT_RGBA64;
+    return gray ? OM_FORMAT_GRAY8 : OM_FORMAT_R8G8B8A8;
   }
 
 public:
   PNGDecoder() {
-    png_ptr_ = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    png_ptr_ = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, png_warning_handler);
     if (png_ptr_) {
       info_ptr_ = png_create_info_struct(png_ptr_);
     }
@@ -114,36 +104,47 @@ public:
     bit_depth_ = png_get_bit_depth(png_ptr_, info_ptr_);
     color_type_ = png_get_color_type(png_ptr_, info_ptr_);
 
-    // Transformations to standardize output
-    if (bit_depth_ == 16) {
-#if PNG_LIBPNG_VER >= 10700
-      png_set_scale_16(png_ptr_);
-#else
-      png_set_strip_16(png_ptr_);
-#endif
-      bit_depth_ = 8;
-    }
-
+    // Transformations to standardize output. 16-bit samples are kept as they are: heightmaps,
+    // masks and linear data lose their precision when squeezed into 8 bits. A consumer that only
+    // wants 8 bits reduces them itself.
     if (color_type_ == PNG_COLOR_TYPE_PALETTE) {
       png_set_palette_to_rgb(png_ptr_);
-      color_type_ = PNG_COLOR_TYPE_RGB;
     }
-
     if (color_type_ == PNG_COLOR_TYPE_GRAY && bit_depth_ < 8) {
       png_set_expand_gray_1_2_4_to_8(png_ptr_);
-      bit_depth_ = 8;
     }
+    const bool has_trns = png_get_valid(png_ptr_, info_ptr_, PNG_INFO_tRNS) != 0;
+    if (has_trns) {
+      png_set_tRNS_to_alpha(png_ptr_);
+    }
+    const bool is_16 = bit_depth_ == 16;
+    const bool has_alpha = (color_type_ & PNG_COLOR_MASK_ALPHA) != 0 || has_trns;
+    bool gray = (color_type_ & PNG_COLOR_MASK_COLOR) == 0;
+    if (gray && has_alpha) {
+      // There is no gray+alpha pixel format: such images go out as RGBA.
+      png_set_gray_to_rgb(png_ptr_);
+      gray = false;
+    }
+    if (!gray && !has_alpha) {
+      png_set_add_alpha(png_ptr_, is_16 ? 0xFFFF : 0xFF, PNG_FILLER_AFTER);
+    }
+    if (is_16) {
+      // PNG stores samples big-endian; pictures carry them in native order.
+      const uint16_t probe = 1;
+      if (*reinterpret_cast<const uint8_t*>(&probe) == 1) png_set_swap(png_ptr_);
+    }
+    bit_depth_ = is_16 ? 16 : 8;
+    color_type_ = gray ? PNG_COLOR_TYPE_GRAY : PNG_COLOR_TYPE_RGBA;
 
-    if (color_type_ == PNG_COLOR_TYPE_RGB) {
-      png_set_add_alpha(png_ptr_, 0xFF, PNG_FILLER_AFTER);
-      color_type_ = PNG_COLOR_TYPE_RGBA;
-    } else if (color_type_ == PNG_COLOR_TYPE_GRAY) {
-      png_set_expand(png_ptr_);
+    // png_read_image walks the Adam7 passes itself, but only once the
+    // transform is registered; without this it warns and falls back.
+    if (png_get_interlace_type(png_ptr_, info_ptr_) != PNG_INTERLACE_NONE) {
+      png_set_interlace_handling(png_ptr_);
     }
 
     png_read_update_info(png_ptr_, info_ptr_);
 
-    OMPixelFormat format = get_pixel_format(bit_depth_, color_type_);
+    OMPixelFormat format = get_pixel_format(bit_depth_, color_type_ == PNG_COLOR_TYPE_GRAY);
     Picture pic(format, width_, height_);
 
     std::vector<png_bytep> row_pointers(height_);
@@ -172,7 +173,7 @@ public:
       png_destroy_read_struct(&png_ptr_, nullptr, nullptr);
     }
 
-    png_ptr_ = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    png_ptr_ = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, png_warning_handler);
     if (png_ptr_) {
       info_ptr_ = png_create_info_struct(png_ptr_);
     }
@@ -180,13 +181,30 @@ public:
 };
 
 const CodecDescriptor CODEC_PNG = {
-  .codec_id = static_cast<OMCodecId>(OM_CODEC_PNG),
-  .type = OM_MEDIA_IMAGE,
-  .name = "png",
-  .long_name = "PNG",
-  .vendor = "libpng",
-  .flags = NONE,
-  .decoder_factory = []{ return std::make_unique<PNGDecoder>(); },
+    .codec_id = static_cast<OMCodecId>(OM_CODEC_PNG),
+    .type = OM_MEDIA_IMAGE,
+    .name = "png",
+    .long_name = "PNG",
+    .vendor = "libpng",
+    .flags = NONE,
+    .caps = CodecCaps {
+        .video = VideoCodecCaps {
+            .pix_fmts = {OM_FORMAT_R8G8B8A8, OM_FORMAT_B8G8R8A8, OM_FORMAT_RGBA64,
+                         OM_FORMAT_GRAY8, OM_FORMAT_GRAY16},
+        },
+    },
+    .options = {
+        PNG_ENC_COMPRESSION_LEVEL,
+        PNG_ENC_COMPRESSION_STRATEGY,
+        PNG_ENC_COMPRESSION_MEM_LEVEL,
+        PNG_ENC_COMPRESSION_WINDOW_BITS,
+        PNG_ENC_FILTERS,
+        PNG_ENC_INTERLACE,
+        PNG_ENC_STRIP_ALPHA,
+        PNG_ENC_COLOR_CHUNKS,
+    },
+    .decoder_factory = [] { return std::make_unique<PNGDecoder>(); },
+    .encoder_factory = [] { return createPNGEncoder(); },
 };
 
 } // namespace openmedia

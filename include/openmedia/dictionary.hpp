@@ -1,6 +1,12 @@
 #pragma once
 
 #include <charconv>
+#if defined(__APPLE__)
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
+#include <xlocale.h>
+#endif
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -104,31 +110,35 @@ private:
 };
 
 /**
- * @brief Binary data wrapper
+ * @brief Owning binary blob.
+ *
+ * A dictionary outlives whatever produced the value put into it — a demuxer
+ * hands over bytes it parsed out of a buffer it is about to drop — so this
+ * copies on construction rather than referring to the caller's storage.
  */
 struct OPENMEDIA_ABI BinaryData {
-  std::span<const uint8_t> data;
+  std::vector<uint8_t> bytes;
 
-  constexpr BinaryData() noexcept = default;
-  constexpr BinaryData(std::span<const uint8_t> d) noexcept
-      : data(d) {}
+  BinaryData() = default;
+  BinaryData(std::span<const uint8_t> d)
+      : bytes(d.begin(), d.end()) {}
 
   template<size_t N>
-  constexpr BinaryData(const uint8_t (&arr)[N]) noexcept
-      : data(arr) {}
+  BinaryData(const uint8_t (&arr)[N])
+      : bytes(arr, arr + N) {}
 
-  constexpr auto operator==(const BinaryData& other) const noexcept -> bool {
-    if (data.size() != other.data.size()) return false;
-    if (data.empty() && other.data.empty()) return true;
-    if (data.empty() || other.data.empty()) return false;
-    return std::memcmp(data.data(), other.data.data(), data.size()) == 0;
+  auto span() const noexcept -> std::span<const uint8_t> { return bytes; }
+  auto data() const noexcept -> const uint8_t* { return bytes.data(); }
+  auto size() const noexcept -> size_t { return bytes.size(); }
+  auto empty() const noexcept -> bool { return bytes.empty(); }
+
+  auto operator==(const BinaryData& other) const noexcept -> bool {
+    return bytes == other.bytes;
   }
 
-  constexpr auto operator!=(const BinaryData& other) const noexcept -> bool {
+  auto operator!=(const BinaryData& other) const noexcept -> bool {
     return !(*this == other);
   }
-
-  constexpr auto empty() const noexcept -> bool { return data.empty(); }
 };
 
 /**
@@ -148,7 +158,7 @@ private:
       float,                       // FLOAT
       double,                      // DOUBLE
       std::string,                 // STRING
-      Rational,                  // RATIONAL
+      Rational,                    // RATIONAL
       std::shared_ptr<BinaryData>, // BINARY
       bool,                        // BOOL
       std::shared_ptr<ArrayType>,  // ARRAY
@@ -245,9 +255,10 @@ public:
     if (auto* v = std::get_if<Rational>(&data_)) return *v;
     return std::nullopt;
   }
-  auto getBinary() const noexcept -> std::optional<BinaryData> {
+  // Returning BinaryData itself would copy every byte per read: megabytes for cover art.
+  auto getBinary() const noexcept -> std::optional<std::span<const uint8_t>> {
     if (auto* v = std::get_if<std::shared_ptr<BinaryData>>(&data_)) {
-      if (*v) return **v;
+      if (*v) return (*v)->span();
     }
     return std::nullopt;
   }
@@ -306,9 +317,23 @@ public:
       case 4: return std::get<double>(data_);
       case 5: {
         const auto& s = std::get<std::string>(data_);
+#if defined(__APPLE__)
+        // libc++'s floating-point from_chars is unavailable before macOS 26.
+        // A C locale keeps dictionary numbers independent of the UI locale.
+        static locale_t numeric_locale = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+        if (!numeric_locale || s.empty() || s.front() == '+' || std::isspace(static_cast<unsigned char>(s.front()))) return std::nullopt;
+        char* end = nullptr;
+        const int previous_errno = errno;
+        errno = 0;
+        const double result = strtod_l(s.c_str(), &end, numeric_locale);
+        const bool valid = end != s.c_str() && errno != ERANGE;
+        errno = previous_errno;
+        if (valid) return result;
+#else
         double result {};
         auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), result);
         if (ec == std::errc {}) return result;
+#endif
         return std::nullopt;
       }
       case 6: return std::get<Rational>(data_).toDouble();
@@ -385,9 +410,7 @@ private:
 
   auto mask() const noexcept -> size_t { return entries_.size() - 1; }
 
-  // Returns slot index for insertion (stops at first empty or tombstone, or
-  // the existing matching key). Bounded by table size — cannot loop forever
-  // because growIfNeeded guarantees load factor < 0.75.
+  // growIfNeeded keeps the load factor under 0.75, so this cannot loop forever.
   auto findSlotForInsert(const Key& key) const noexcept -> size_t {
     const size_t m = mask();
     size_t slot = key.hash() & m;
@@ -506,7 +529,7 @@ public:
   auto setInt64(const Key& key, int64_t v) -> Value& { return set(key, Value(v)); }
   auto setFloat(const Key& key, float v) -> Value& { return set(key, Value(v)); }
   auto setDouble(const Key& key, double v) -> Value& { return set(key, Value(v)); }
-  auto setString(const Key& key, const std::string& v) -> Value& { return set(key, Value(v)); }
+  auto setString(const Key& key, std::string&& v) -> Value& { return set(key, Value(std::move(v))); }
   auto setString(const Key& key, std::string_view v) -> Value& { return set(key, Value(std::string(v))); }
   auto setRational(const Key& key, Rational v) -> Value& { return set(key, Value(v)); }
   auto setBinary(const Key& key, std::span<const uint8_t> d) -> Value& { return set(key, Value(d)); }
@@ -576,7 +599,7 @@ public:
     }
     return dv;
   }
-  auto getBinary(const Key& key) const noexcept -> std::optional<BinaryData> {
+  auto getBinary(const Key& key) const noexcept -> std::optional<std::span<const uint8_t>> {
     if (auto* v = get(key)) return v->getBinary();
     return std::nullopt;
   }

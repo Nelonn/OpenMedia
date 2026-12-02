@@ -31,6 +31,8 @@ public:
   PFN<AVMediaType(AVCodecID)> avcodec_get_type = nullptr;
   PFN<const char*(AVCodecID)> avcodec_get_name = nullptr;
   PFN<const AVCodec*(void**)> av_codec_iterate = nullptr;
+  PFN<int(const AVCodec*)> av_codec_is_decoder = nullptr;
+  PFN<int(const AVCodec*)> av_codec_is_encoder = nullptr;
   PFN<AVPacket*()> av_packet_alloc = nullptr;
   PFN<void(AVPacket**)> av_packet_free = nullptr;
   PFN<void(AVPacket*)> av_packet_unref = nullptr;
@@ -56,7 +58,7 @@ private:
   std::mutex load_mutex_;
 };
 
-static auto avErrorToOmError(int err) -> OMError {
+inline auto avErrorToOmError(int err) -> OMError {
   if (err >= 0) return OM_SUCCESS;
 
   if (err == AVERROR_EOF) return OM_IO_END_OF_STREAM;

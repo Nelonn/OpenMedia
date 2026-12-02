@@ -8,6 +8,9 @@ on:
     branches:
       - main
 
+env:
+  LLVM_VERSION: 23.1.7 # Clang on Windows
+
 jobs:
   test_builds:
     name: ${{ matrix.os }} (${{ matrix.compiler }})
@@ -35,11 +38,56 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      #- name: Run gitdeps
-      #  uses: Nelonn/gitdeps@v0.2.3
-      #  with:
-      #    gitdeps_ver: 0.2.3
-      #    gitdeps_args: -e examples
+      - name: Install UniDeps (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          OS=$(echo "${{ runner.os }}" | tr '[:upper:]' '[:lower:]')
+          ARCH=$(echo "${{ runner.arch }}" | tr '[:upper:]' '[:lower:]')
+          EXT=$([ "$OS" = "linux" ] && echo "tar.gz" || echo "zip")
+          URL="https://github.com/Nelonn/unideps/releases/download/nightly/unideps-${OS}-${ARCH}.${EXT}"
+          TEMP_DIR=$(mktemp -d)
+          DEST_DIR="$HOME/.local/bin"
+          mkdir -p "$DEST_DIR"
+          curl -sSfL "$URL" -o "$TEMP_DIR/archive.${EXT}"
+          if [ "$EXT" = "tar.gz" ]; then
+            tar -xzf "$TEMP_DIR/archive.${EXT}" -C "$TEMP_DIR"
+          else
+            unzip -q "$TEMP_DIR/archive.${EXT}" -d "$TEMP_DIR"
+          fi
+          find "$TEMP_DIR" -type f -name unideps -exec mv {} "$DEST_DIR/unideps" \;
+          chmod +x "$DEST_DIR/unideps"
+          rm -rf "$TEMP_DIR"
+          echo "$DEST_DIR" >> $GITHUB_PATH
+
+      - name: Install UniDeps (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          $arch = "${{ runner.arch }}".ToLower()
+          $url = "https://github.com/Nelonn/unideps/releases/download/nightly/unideps-windows-$arch.zip"
+          $destDir = "$env:USERPROFILE\.local\bin"
+          $tempDir = Join-Path $env:RUNNER_TEMP ([System.IO.Path]::GetRandomFileName())
+          New-Item -ItemType Directory -Force -Path $destDir, $tempDir | Out-Null
+          $zipPath = Join-Path $tempDir "unideps.zip"
+          curl.exe -sSfL $url -o $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $tempDir -Force
+          $exe = Get-ChildItem -Path $tempDir -Filter "unideps.exe" -Recurse | Select-Object -First 1
+          Move-Item -Path $exe.FullName -Destination (Join-Path $destDir "unideps.exe") -Force
+          Remove-Item -Recurse -Force $tempDir
+          "$destDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: UniDeps version
+        run: unideps --version
+
+      # Only the compressed package archives are cached: unideps unpacks installed/
+      # from them, and sources/ (git checkouts) are too large to be worth it.
+      - name: Restore UniDeps cache
+        id: unideps-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.unideps/cache
+          key: unideps-${{ matrix.os }}-${{ runner.arch }}-${{ matrix.compiler }}-${{ hashFiles('unideps.toml', 'third_party/*.patch') }}
+          restore-keys: |
+            unideps-${{ matrix.os }}-${{ runner.arch }}-${{ matrix.compiler }}-
 
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
@@ -91,15 +139,70 @@ jobs:
           echo "CC=gcc" >> $env:GITHUB_ENV
           echo "CXX=g++" >> $env:GITHUB_ENV
 
+      # Chocolatey and the runner image lag behind, so use the official LLVM archive.
+      - name: Restore Clang cache (Windows)
+        id: llvm-cache
+        if: matrix.compiler == 'Clang' && runner.os == 'Windows'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-windows-${{ runner.arch }}
+
+      - name: Download Clang (Windows)
+        if: matrix.compiler == 'Clang' && runner.os == 'Windows' && steps.llvm-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          ARCH=${{ runner.arch == 'ARM64' && 'aarch64' || 'x86_64' }}
+          NAME="clang+llvm-$LLVM_VERSION-$ARCH-pc-windows-msvc"
+          WORK=$(cygpath -u "$RUNNER_TEMP")
+
+          curl -sSfL --retry 3 -o "$WORK/llvm.tar.xz" \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/$NAME.tar.xz"
+
+          # Only the tools and the builtin headers/runtimes are needed, not the LLVM libraries
+          mkdir -p "$WORK/llvm"
+          tar -xJf "$WORK/llvm.tar.xz" -C "$WORK/llvm" --strip-components=1 \
+            --wildcards "$NAME/bin/*" "$NAME/lib/clang/*"
+          rm "$WORK/llvm.tar.xz"
+
+      # Saved right away, so a failed build doesn't throw the download away
+      - name: Save Clang cache (Windows)
+        if: matrix.compiler == 'Clang' && runner.os == 'Windows' && steps.llvm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/llvm
+          key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
+
       - name: Setup Clang (Windows)
         if: matrix.compiler == 'Clang' && runner.os == 'Windows'
+        shell: bash
         run: |
-          choco install llvm -y
-          echo "CC=clang" >> $env:GITHUB_ENV
-          echo "CXX=clang++" >> $env:GITHUB_ENV
+          BIN="$(cygpath -m "$RUNNER_TEMP")/llvm/bin"
+          "$BIN/clang" --version
+          cygpath -w "$BIN" >> "$GITHUB_PATH"
+          echo "CC=$BIN/clang.exe" >> "$GITHUB_ENV"
+          echo "CXX=$BIN/clang++.exe" >> "$GITHUB_ENV"
 
       - name: CMake Configure
         run: cmake -B build -GNinja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DOPENMEDIA_EXAMPLES=ON -DOPENMEDIA_INSTALL=OFF ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && matrix.compiler == 'Clang' && '-DCMAKE_SYSTEM_PROCESSOR="arm64" -DCMAKE_C_FLAGS="-target aarch64-pc-windows-msvc" -DCMAKE_CXX_FLAGS="-target aarch64-pc-windows-msvc"' || '' }} ${{ runner.os == 'Windows' && '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded' || '' }}
+
+      # Saved right after configure (where unideps builds everything), so it is kept even
+      # when the OpenMedia build itself fails. Not saved after a failed configure: a partial
+      # cache under the exact key would block later saves.
+      - name: Save UniDeps cache
+        if: steps.unideps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.unideps/cache
+          key: ${{ steps.unideps-cache.outputs.cache-primary-key }}
+
+      - name: Upload UniDeps logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unideps-logs-${{ matrix.os }}-${{ runner.arch }}-${{ matrix.compiler }}
+          path: ~/.unideps/logs
+          if-no-files-found: ignore
 
       - name: CMake Build
         run: cmake --build build --target OpenMediaExample

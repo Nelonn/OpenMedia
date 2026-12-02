@@ -2,7 +2,6 @@
 
 #include <openmedia/codec_defs.h>
 #include <openmedia/media.hpp>
-#include <openmedia/metadata_keys.hpp>
 #include <cstdint>
 #include <openmedia/audio.hpp>
 #include <openmedia/dictionary.hpp>
@@ -58,11 +57,14 @@ struct OPENMEDIA_ABI MediaFormat {
       uint32_t width;
       uint32_t height;
       Rational framerate;
+      Rational sample_aspect_ratio;
       OMPixelFormat format = OM_FORMAT_UNKNOWN;
+      OMFieldOrder field_order;
       OMColorSpace color_space;
       OMTransferCharacteristic transfer_char;
       OMColorPrimaries color_primaries;
       OMColorRange color_range;
+      OMCrop crop;
       OMMasteringDisplayMetadata mastering_display;
       OMContentLightLevel content_light_level;
     } video;
@@ -92,6 +94,14 @@ struct OPENMEDIA_ABI Track {
 
   auto isCover() const -> bool {
     return (disposition & OM_DISPOSITION_COVER) != 0;
+  }
+
+  auto isSubtitle() const -> bool {
+    return format.type == OM_MEDIA_SUBTITLE;
+  }
+
+  auto isAttachment() const -> bool {
+    return format.type == OM_MEDIA_ATTACHMENT;
   }
 };
 

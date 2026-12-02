@@ -65,14 +65,6 @@ static constexpr uint32_t OST_ICH_HASH = FOURCC('i', 'c', 'h', '#'); // 48x48
 static constexpr uint32_t OST_ICM_HASH = FOURCC('i', 'c', 'm', '#'); // 16x12
 static constexpr uint32_t OST_ICON = FOURCC('I', 'C', 'O', 'N');     // 32x32 no mask
 
-// Non-image metadata types (skip)
-static constexpr uint32_t OST_TOC = FOURCC('T', 'O', 'C', ' ');
-static constexpr uint32_t OST_ICNV = FOURCC('i', 'c', 'n', 'V');
-static constexpr uint32_t OST_NAME = FOURCC('n', 'a', 'm', 'e');
-static constexpr uint32_t OST_INFO = FOURCC('i', 'n', 'f', 'o');
-static constexpr uint32_t OST_SBTP = FOURCC('s', 'b', 't', 'p');
-static constexpr uint32_t OST_SLCT = FOURCC('s', 'l', 'c', 't');
-
 // PNG magic
 static constexpr uint8_t PNG_SIG[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
 
@@ -96,13 +88,8 @@ static constexpr uint8_t MAC_PALETTE_4[16][3] = {
     {0x00, 0x00, 0x00},
 };
 
-// 8-bit Mac palette — first 256 entries of the standard Mac System Palette.
-// Only the first few and last few are distinctive; the bulk is a 6x6x6 cube.
-// This is a compact generator rather than a 256-entry table.
 static void mac8bppColor(uint8_t idx, uint8_t& r, uint8_t& g, uint8_t& b) {
-  // The Mac 256-color system palette is defined by the original Quickdraw
-  // color manager.  Indices 0–215 are a 6x6x6 RGB cube; 216–255 are grays
-  // and special colors.  The exact mapping matches libicns / Apple sources.
+  // QuickDraw's system palette: 0-215 a 6x6x6 cube, 216-255 grays. Matches libicns.
   static constexpr uint8_t LEVELS[6] = {0xFF, 0xCC, 0x99, 0x66, 0x33, 0x00};
   if (idx <= 215) {
     uint8_t i = idx;
@@ -117,35 +104,6 @@ static void mac8bppColor(uint8_t idx, uint8_t& r, uint8_t& g, uint8_t& b) {
     uint8_t v = static_cast<uint8_t>(255 - step * (255 / 39));
     r = g = b = v;
   }
-}
-
-// Decompress one channel of PackBits-encoded data.
-// Returns false if the output buffer is not exactly filled.
-static auto packbitsDecompress(
-    const uint8_t* src, size_t src_len,
-    uint8_t* dst, size_t dst_len) -> bool {
-  size_t si = 0, di = 0;
-  while (si < src_len && di < dst_len) {
-    uint8_t n = src[si++];
-    if (n < 0x80) {
-      // Literal run: copy (n+1) bytes verbatim
-      size_t count = static_cast<size_t>(n) + 1;
-      if (si + count > src_len) return false;
-      if (di + count > dst_len) count = dst_len - di; // clamp
-      memcpy(dst + di, src + si, count);
-      si += (static_cast<size_t>(n) + 1); // always advance full run in source
-      di += count;
-    } else {
-      // Repeat run: repeat next byte (n - 0x80 + 3) times
-      size_t count = static_cast<size_t>(n) - 0x80 + 3;
-      if (si >= src_len) return false;
-      uint8_t val = src[si++];
-      size_t to_write = std::min(count, dst_len - di);
-      memset(dst + di, val, to_write);
-      di += count; // track even if clamped, for dst_len check
-    }
-  }
-  return (di >= dst_len);
 }
 
 static auto isPNG(const uint8_t* data, size_t len) -> bool {
@@ -232,9 +190,7 @@ class ICNSDemuxer final : public BaseDemuxer {
   // All parsed elements from the file (includes metadata chunks)
   std::vector<ParsedElement> all_elements_;
 
-  // Subset of all_elements_ that are actual image-bearing entries
-  // (priority >= 0), sorted by descending priority.  Track index N
-  // corresponds to image_elements_[N].
+  // Track index N is image_elements_[N]; sorted by descending priority.
   std::vector<ParsedElement> image_elements_;
 
   // Index of the next track whose packet has not yet been emitted.
@@ -305,13 +261,11 @@ public:
     const int track_idx = next_track_idx_++;
     const ParsedElement& el = image_elements_[static_cast<size_t>(track_idx)];
 
-    // Read raw element payload
     std::vector<uint8_t> raw(el.data_len);
     input_->seek(static_cast<int64_t>(el.data_offset), Whence::BEG);
     size_t bytes_read = input_->read({raw.data(), raw.size()});
     raw.resize(bytes_read);
 
-    // Decode/convert based on element type
     std::vector<uint8_t> decoded;
     OMError err = decodeElement(el, raw, decoded);
     if (err != OM_SUCCESS) return Err(err);
@@ -492,8 +446,8 @@ private:
 
   // ARGB decoder (ic04, ic05, icsb)
   static auto decodeARGB(const ParsedElement& el,
-                  std::span<const uint8_t> raw,
-                  std::vector<uint8_t>& out) -> OMError {
+                         std::span<const uint8_t> raw,
+                         std::vector<uint8_t>& out) -> OMError {
     ElementInfo info = elementInfo(el.type);
     uint32_t w = info.width;
     uint32_t h = info.height;
@@ -516,15 +470,18 @@ private:
 
     consumed = decompressChannel(src, avail, ch_a, n_pixels);
     if (!consumed) return OM_FORMAT_PARSE_FAILED;
-    src += consumed; avail -= consumed;
+    src += consumed;
+    avail -= consumed;
 
     consumed = decompressChannel(src, avail, ch_r, n_pixels);
     if (!consumed) return OM_FORMAT_PARSE_FAILED;
-    src += consumed; avail -= consumed;
+    src += consumed;
+    avail -= consumed;
 
     consumed = decompressChannel(src, avail, ch_g, n_pixels);
     if (!consumed) return OM_FORMAT_PARSE_FAILED;
-    src += consumed; avail -= consumed;
+    src += consumed;
+    avail -= consumed;
 
     // Blue is last; tolerate partial decompression (known macOS 11 bug).
     decompressChannel(src, avail, ch_b, n_pixels);
@@ -563,11 +520,13 @@ private:
 
     consumed = decompressChannel(src, src_len, ch_r.data(), n_pixels);
     if (!consumed) return OM_FORMAT_PARSE_FAILED;
-    src += consumed; src_len -= consumed;
+    src += consumed;
+    src_len -= consumed;
 
     consumed = decompressChannel(src, src_len, ch_g.data(), n_pixels);
     if (!consumed) return OM_FORMAT_PARSE_FAILED;
-    src += consumed; src_len -= consumed;
+    src += consumed;
+    src_len -= consumed;
 
     consumed = decompressChannel(src, src_len, ch_b.data(), n_pixels);
     if (!consumed) return OM_FORMAT_PARSE_FAILED;

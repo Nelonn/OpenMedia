@@ -41,7 +41,7 @@ auto getCodecMeta(OMCodecId codec_id) -> CodecMeta {
     case OM_CODEC_ALAC: return {"ALAC", "Apple Lossless Audio Codec", OM_MEDIA_AUDIO};
     case OM_CODEC_APE: return {"APE", "Monkey's Audio", OM_MEDIA_AUDIO};
     case OM_CODEC_WMA: return {"WMA", "Windows Media Audio", OM_MEDIA_AUDIO};
-    case OM_CODEC_DTS: return {"DTS", "DTS Coherent Acoustics", OM_MEDIA_AUDIO};
+    case OM_CODEC_DTS: return {"DCA", "DTS Coherent Acoustics", OM_MEDIA_AUDIO};
     case OM_CODEC_AC3: return {"AC-3", "Dolby Digital", OM_MEDIA_AUDIO};
     case OM_CODEC_EAC3:
       return {"E-AC-3", "Dolby Digital Plus", OM_MEDIA_AUDIO};
@@ -79,6 +79,23 @@ auto getCodecMeta(OMCodecId codec_id) -> CodecMeta {
     case OM_CODEC_TGA: return {"TGA", "Truevision TGA", OM_MEDIA_IMAGE};
     case OM_CODEC_EXR: return {"EXR", "OpenEXR", OM_MEDIA_IMAGE};
     case OM_CODEC_DNG: return {"DNG", "Digital Negative", OM_MEDIA_IMAGE};
+
+    case OM_CODEC_SUBRIP: return {"SubRip", "SubRip Subtitle", OM_MEDIA_SUBTITLE};
+    case OM_CODEC_ASS: return {"ASS", "Advanced SubStation Alpha Subtitle", OM_MEDIA_SUBTITLE};
+    case OM_CODEC_SSA: return {"SSA", "SubStation Alpha Subtitle", OM_MEDIA_SUBTITLE};
+    case OM_CODEC_WEBVTT: return {"WebVTT", "Web Video Text Tracks Subtitle", OM_MEDIA_SUBTITLE};
+    case OM_CODEC_MOV_TEXT: return {"mov_text", "3GPP Timed Text Subtitle", OM_MEDIA_SUBTITLE};
+    case OM_CODEC_TTML: return {"TTML", "Timed Text Markup Language", OM_MEDIA_SUBTITLE};
+    case OM_CODEC_HDMV_PGS: return {"PGS", "HDMV Presentation Graphic Stream Subtitle", OM_MEDIA_SUBTITLE};
+    case OM_CODEC_VOBSUB: return {"VobSub", "VobSub Subtitle", OM_MEDIA_SUBTITLE};
+    case OM_CODEC_CEA608: return {"CEA-608", "EIA-608 Closed Captions", OM_MEDIA_SUBTITLE};
+    case OM_CODEC_CEA708: return {"CEA-708", "EIA-708 Closed Captions", OM_MEDIA_SUBTITLE};
+
+    case OM_CODEC_TTF: return {"TTF", "TrueType Font", OM_MEDIA_ATTACHMENT};
+    case OM_CODEC_OTF: return {"OTF", "OpenType Font", OM_MEDIA_ATTACHMENT};
+    case OM_CODEC_WOFF: return {"WOFF", "Web Open Font Format", OM_MEDIA_ATTACHMENT};
+    case OM_CODEC_WOFF2: return {"WOFF2", "Web Open Font Format 2", OM_MEDIA_ATTACHMENT};
+    case OM_CODEC_BIN_DATA: return {"Binary Data", "Binary Data Attachment", OM_MEDIA_ATTACHMENT};
 
     default: return {};
   }
@@ -162,6 +179,18 @@ auto profileToString(OMCodecId codec, OMProfile profile) -> std::string_view {
         case OM_PROFILE_AAC_USAC: return "xHE-AAC (USAC)";
         case OM_PROFILE_MPEG2_AAC_LOW: return "MPEG-2 LC";
         case OM_PROFILE_MPEG2_AAC_HE: return "MPEG-2 HE-AAC";
+        default: break;
+      }
+      break;
+
+    case OM_CODEC_DTS:
+      switch (profile) {
+        case OM_PROFILE_DTS: return "DTS";
+        case OM_PROFILE_DTS_ES: return "DTS-ES";
+        case OM_PROFILE_DTS_96_24: return "DTS 96/24";
+        case OM_PROFILE_DTS_HD_HRA: return "DTS-HD HRA";
+        case OM_PROFILE_DTS_HD_MA: return "DTS-HD MA";
+        case OM_PROFILE_DTS_EXPRESS: return "DTS Express";
         default: break;
       }
       break;

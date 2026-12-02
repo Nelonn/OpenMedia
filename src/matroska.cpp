@@ -2,10 +2,14 @@
 #include <mkvmuxer/mkvwriter.h>
 #include <mkvparser/mkvparser.h>
 #include <mkvparser/mkvreader.h>
+#include <algorithm>
+#include <annexb.hpp>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <limits>
 #include <map>
+#include <nal_config.hpp>
 #include <optional>
 #include <openmedia/audio.hpp>
 #include <openmedia/format_api.hpp>
@@ -15,18 +19,47 @@
 #include <openmedia/result.hpp>
 #include <openmedia/track.hpp>
 #include <openmedia/video.hpp>
+#include <openmedia/metadata_keys.hpp>
 #include <span>
+#include <util/color_codes.hpp>
+#include <util/date_time.hpp>
 #include <util/demuxer_base.hpp>
 #include <util/io_util.hpp>
+#include <vector>
 
 namespace openmedia {
 
 static constexpr uint64_t MKV_TRACK_ENTRY = 0xAE;
+static constexpr uint64_t MKV_FLAG_DEFAULT = 0x88;
+static constexpr uint64_t MKV_FLAG_FORCED = 0x55AA;
+
+static constexpr uint64_t MKV_DATE_UTC = 0x4461;
+
+static constexpr uint64_t MKV_TAG = 0x7373;
+static constexpr uint64_t MKV_TARGETS = 0x63C0;
+static constexpr uint64_t MKV_TARGET_TYPE_VALUE = 0x68CA;
+static constexpr uint64_t MKV_TAG_TRACK_UID = 0x63C5;
+static constexpr uint64_t MKV_SIMPLE_TAG = 0x67C8;
+static constexpr uint64_t MKV_TAG_NAME = 0x45A3;
+static constexpr uint64_t MKV_TAG_STRING = 0x4487;
+
+static constexpr uint64_t MKV_CUES = 0x1C53BB6B;
+
+static constexpr uint64_t MKV_ATTACHMENTS = 0x1941A469;
+static constexpr uint64_t MKV_ATTACHED_FILE = 0x61A7;
+static constexpr uint64_t MKV_FILE_NAME = 0x466E;
+static constexpr uint64_t MKV_FILE_MIME_TYPE = 0x4660;
+static constexpr uint64_t MKV_FILE_DATA = 0x465C;
+
+// TargetTypeValue 50 and above describe the album or movie rather than the
+// individual track, which is what tells an ALBUM title from a TRACK title.
+static constexpr uint64_t MKV_TARGET_TYPE_ALBUM = 50;
 static constexpr uint64_t MKV_BLOCK_ADDITION_MAPPING = 0x41E4;
 static constexpr uint64_t MKV_BLOCK_ADD_ID_VALUE = 0x41F0;
 static constexpr uint64_t MKV_BLOCK_ADD_ID_TYPE = 0x41E7;
 static constexpr uint64_t MKV_BLOCK_ADD_ID_EXTRA_DATA = 0x41ED;
-static constexpr uint64_t MKV_BLOCK_ADD_ID_TYPE_DOLBY_VISION = 4;
+static constexpr uint64_t MKV_BLOCK_ADD_ID_TYPE_DVCC = 0x64766343; // 'dvcC'
+static constexpr uint64_t MKV_BLOCK_ADD_ID_TYPE_DVVC = 0x64767643; // 'dvvC'
 
 struct EbmlElementView {
   uint64_t id = 0;
@@ -75,6 +108,76 @@ static auto readEbmlUInt(std::span<const uint8_t> data) -> std::optional<uint64_
   return value;
 }
 
+static auto ebmlString(std::span<const uint8_t> data) -> std::string {
+  // Matroska pads strings with trailing NULs rather than trimming the element.
+  size_t size = data.size();
+  while (size > 0 && data[size - 1] == 0) --size;
+  return std::string(reinterpret_cast<const char*>(data.data()), size);
+}
+
+// EBML dates count nanoseconds from 2001-01-01T00:00:00 UTC and may be
+// negative.
+static auto ebmlDateToIso(std::span<const uint8_t> data) -> std::string {
+  if (data.empty() || data.size() > 8) return {};
+
+  int64_t nanoseconds = (data[0] & 0x80u) ? -1 : 0; // sign-extend
+  for (const uint8_t b : data) nanoseconds = (nanoseconds << 8) | b;
+
+  constexpr int64_t NS_PER_SECOND = 1'000'000'000LL;
+  constexpr int64_t EPOCH_2001_UNIX = 978'307'200LL; // 2001-01-01 from 1970-01-01
+
+  // Floor division, so a negative remainder still belongs to the earlier second.
+  int64_t seconds = nanoseconds / NS_PER_SECOND;
+  if (nanoseconds % NS_PER_SECOND < 0) --seconds;
+
+  return date_time::formatIso8601Utc(seconds + EPOCH_2001_UNIX);
+}
+
+// The same name means different things by target, so TITLE and ARTIST resolve against it.
+static auto metadataKeyForTagName(std::string_view name, uint64_t target_type)
+    -> const Key* {
+  const bool album_level = target_type >= MKV_TARGET_TYPE_ALBUM;
+
+  if (name == "TITLE") return album_level ? &ALBUM : &TITLE;
+  if (name == "ARTIST" || name == "LEAD_PERFORMER") {
+    return album_level ? &ALBUM_ARTIST : &ARTIST;
+  }
+
+  static const struct {
+    std::string_view name;
+    const Key& key;
+  } TABLE[] = {
+      {"ALBUM", ALBUM},
+      {"ALBUM_ARTIST", ALBUM_ARTIST},
+      {"GENRE", GENRE},
+      {"DATE", DATE},
+      {"DATE_RELEASED", DATE},
+      {"DATE_RECORDED", DATE},
+      {"COMMENT", COMMENT},
+      {"COMMENTS", COMMENT},
+      {"DESCRIPTION", DESCRIPTION},
+      {"COMPOSER", COMPOSER},
+      {"ENCODER", ENCODER},
+      {"COPYRIGHT", COPYRIGHT},
+      {"LYRICS", LYRICS},
+      {"PUBLISHER", PUBLISHER},
+      {"LANGUAGE", LANGUAGE},
+      {"PART_NUMBER", TRACK_NUMBER},
+      {"TOTAL_PARTS", TRACK_TOTAL},
+      {"BPM", BPM},
+  };
+  for (const auto& entry : TABLE) {
+    if (entry.name == name) return &entry.key;
+  }
+  return nullptr;
+}
+
+// Keys whose values are counts rather than text.
+static auto isNumericMetadataKey(const Key& key) -> bool {
+  return key == TRACK_NUMBER || key == TRACK_TOTAL || key == DISC_NUMBER ||
+         key == DISC_TOTAL || key == BPM;
+}
+
 static void setDolbyVisionConfigurationMetadata(Dictionary& metadata, std::span<const uint8_t> data) {
   if (data.size() < 4) return;
 
@@ -99,27 +202,43 @@ static void setDolbyVisionConfigurationMetadata(Dictionary& metadata, std::span<
 }
 
 class InputStreamMkvReader final : public mkvparser::IMkvReader {
-  std::unique_ptr<RandomRead> random_;
+  InputStream* stream_ = nullptr;
+  std::optional<RandomRead> random_;
+  int64_t end_ = -1;
 
 public:
   explicit InputStreamMkvReader(InputStream* stream) {
     if (stream && stream->canSeek()) {
-      random_ = std::make_unique<RandomRead>(stream);
+      stream_ = stream;
+      // RandomRead requires a fixed length and caches it at construction.
+      // A growing positional stream is addressable but has no final length.
+      if (stream->size() >= 0) random_ = RandomRead(stream);
     }
   }
 
   auto Read(long long position, long length, unsigned char* buffer) -> int override {
-    if (!random_ || position < 0 || length < 0) return -1;
-    if (!random_->read(position, buffer, static_cast<size_t>(length))) return -1;
+    if (!stream_ || position < 0 || length < 0) return -1;
+    if (random_) return random_->read(position, buffer, static_cast<size_t>(length)) ? 0 : -1;
+    if (!stream_->seek(position, Whence::BEG)) return -1;
+    // Read only what the parser needs. Read-ahead can block waiting for media
+    // that has not been assembled yet, even when the requested header exists.
+    const size_t got = stream_->read(std::span<uint8_t>(buffer, static_cast<size_t>(length)));
+    if (got != static_cast<size_t>(length)) {
+      end_ = position + static_cast<int64_t>(got);
+      return -1;
+    }
     return 0;
   }
 
   auto Length(long long* total, long long* available) -> int override {
-    if (!random_) return -1;
-    const int64_t size = random_->size();
+    if (!stream_) return -1;
+    const int64_t reported = stream_->size();
+    const int64_t size = reported >= 0 ? reported : end_;
     if (total) *total = size;
-    if (available) *available = size;
-    return (size >= 0) ? 0 : -1;
+    // IMkvReader permits total == -1. Reads of future bytes block in the
+    // underlying stream until data arrives or EOF is known.
+    if (available) *available = size >= 0 ? size : std::numeric_limits<int64_t>::max();
+    return 0;
   }
 };
 
@@ -130,9 +249,14 @@ class MatroskaDemuxer final : public BaseDemuxer {
 
   std::map<int32_t, int32_t> track_map_;
 
+  // Length-prefixed NAL streams (CodecPrivate is an avcC/hvcC/vvcC record) are
+  // rewritten to Annex-B on the way out; indexed by track index.
+  std::map<int32_t, std::unique_ptr<BitStreamFilter>> bsf_;
+
   const mkvparser::Cluster* current_cluster_ = nullptr;
   const mkvparser::BlockEntry* current_block_entry_ = nullptr;
-  long long next_cluster_pos_ = 0;
+  // A seek leaves current_block_entry_ on the entry to read, not on a read one.
+  bool resume_at_entry_ = false;
 
   long long timecode_scale_ = 1'000'000LL;
 
@@ -141,6 +265,14 @@ class MatroskaDemuxer final : public BaseDemuxer {
   int32_t current_stream_index_ = 0;
   bool current_is_keyframe_ = false;
   int64_t current_timestamp_tc_ = 0;
+
+  // A cluster can begin mid-GOP: the cue points inside it, and without cues a boundary is a
+  // keyframe only by convention. Leading blocks reference undecoded pictures, so they are dropped.
+  int32_t skip_to_keyframe_track_ = -1;
+  int skipped_blocks_ = 0;
+
+  // A track with unmarked keyframes would lose every block; a broken second beats nothing.
+  static constexpr int MAX_SKIPPED_BLOCKS = 512;
 
 public:
   MatroskaDemuxer() = default;
@@ -177,21 +309,28 @@ public:
     if (OMError err = buildTrackMap(tracks); err != OM_SUCCESS)
       return err;
 
+    parseSegmentInfoMetadata();
+    parseTagsMetadata();
+    parseAttachments();
+
     if (const mkvparser::SegmentInfo* info = segment_->GetInfo()) {
       const long long duration_ns = info->GetDuration();
       const long long timecode_scale = info->GetTimeCodeScale();
       int64_t duration = static_cast<int64_t>(static_cast<double>(duration_ns) / static_cast<double>(timecode_scale));
       for (Track& t : tracks_) {
-        t.duration = duration;
+        if (t.format.type != OM_MEDIA_ATTACHMENT) {
+          t.duration = duration;
+        }
       }
     }
 
-    long long cluster_pos = 0;
-    long cluster_size = 0;
-    if (segment_->LoadCluster(cluster_pos, cluster_size) < 0)
+    loadCues();
+
+    long long load_pos = 0;
+    long load_size = 0;
+    if (segment_->LoadCluster(load_pos, load_size) < 0)
       return OM_FORMAT_PARSE_FAILED;
 
-    next_cluster_pos_ = cluster_pos;
     current_cluster_ = segment_->GetFirst();
 
     return OM_SUCCESS;
@@ -201,12 +340,15 @@ public:
     current_block_ = nullptr;
     current_frame_index_ = 0;
     current_block_entry_ = nullptr;
+    resume_at_entry_ = false;
     current_cluster_ = nullptr;
-    next_cluster_pos_ = 0;
+    skip_to_keyframe_track_ = -1;
+    skipped_blocks_ = 0;
     timecode_scale_ = 1'000'000LL;
     segment_.reset();
     mkv_reader_.reset();
     track_map_.clear();
+    bsf_.clear();
     input_.reset();
   }
 
@@ -219,7 +361,10 @@ public:
         return Err(OM_FORMAT_END_OF_FILE);
 
       const mkvparser::BlockEntry* entry = nullptr;
-      if (!current_block_entry_) {
+      if (resume_at_entry_) {
+        entry = current_block_entry_;
+        resume_at_entry_ = false;
+      } else if (!current_block_entry_) {
         if (current_cluster_->GetFirst(entry) < 0)
           return Err(OM_FORMAT_PARSE_FAILED);
       } else {
@@ -228,18 +373,10 @@ public:
       }
 
       if (!entry || entry->EOS()) {
-        long load_size = 0;
-        const int rc = segment_->LoadCluster(next_cluster_pos_, load_size);
+        auto next = advanceCluster(current_cluster_);
+        if (next.isErr()) return Err(std::move(next).unwrapErr());
 
-        if (rc < 0)
-          return Err(OM_FORMAT_PARSE_FAILED);
-
-        if (rc == 1) {
-          current_cluster_ = nullptr;
-        } else {
-          current_cluster_ = segment_->GetLast();
-        }
-
+        current_cluster_ = next.unwrap();
         current_block_entry_ = nullptr;
         continue;
       }
@@ -252,6 +389,12 @@ public:
       const long long track_num = block->GetTrackNumber();
       auto it = track_map_.find(static_cast<int32_t>(track_num));
       if (it == track_map_.end()) continue;
+
+      // What a seek landed in the middle of; see skip_to_keyframe_track_.
+      if (it->second == skip_to_keyframe_track_) {
+        if (!block->IsKey() && ++skipped_blocks_ < MAX_SKIPPED_BLOCKS) continue;
+        skip_to_keyframe_track_ = -1;
+      }
 
       current_block_ = block;
       current_frame_index_ = 0;
@@ -268,72 +411,424 @@ public:
   }
 
   auto seek(int32_t stream_idx, int64_t timestamp, SeekMode mode) -> OMError override {
-    if (!segment_) return OM_FORMAT_PARSE_FAILED;
-    if (track_map_.empty()) return OM_FORMAT_PARSE_FAILED;
+    if (!segment_ || track_map_.empty()) return OM_FORMAT_PARSE_FAILED;
+    if (timestamp < 0) return OM_COMMON_INVALID_ARGUMENT;
+
+    const mkvparser::Tracks* tracks = segment_->GetTracks();
+    if (!tracks) return OM_FORMAT_PARSE_FAILED;
+
+    // Whole-file seeks follow the picture: sound answers with whatever is nearest, leaving the
+    // picture to decode from mid-GOP.
+    long long target_track_num = track_map_.begin()->first;
+    for (const auto& [num, idx] : track_map_) {
+      if (idx < static_cast<int32_t>(tracks_.size()) &&
+          tracks_[static_cast<size_t>(idx)].format.type == OM_MEDIA_VIDEO) {
+        target_track_num = num;
+        break;
+      }
+    }
+    if (track_map_.contains(static_cast<int32_t>(target_track_num)) &&
+        tracks_[static_cast<size_t>(track_map_[static_cast<int32_t>(target_track_num)])].format.type != OM_MEDIA_VIDEO) {
+      for (const auto& [num, idx] : track_map_) {
+        if (idx < static_cast<int32_t>(tracks_.size()) &&
+            tracks_[static_cast<size_t>(idx)].format.type == OM_MEDIA_AUDIO) {
+          target_track_num = num;
+          break;
+        }
+      }
+    }
+    if (stream_idx >= 0) {
+      bool found = false;
+      for (const auto& [num, idx] : track_map_) {
+        if (idx == stream_idx) {
+          target_track_num = num;
+          found = true;
+          break;
+        }
+      }
+      if (!found) return OM_FORMAT_STREAM_NOT_FOUND;
+    }
+
+    const long long target_ns =
+        (stream_idx < 0) ? timestamp * 1'000LL : timestamp * timecode_scale_;
 
     current_block_ = nullptr;
     current_frame_index_ = 0;
+    current_block_entry_ = nullptr;
+    resume_at_entry_ = false;
+    current_cluster_ = nullptr;
+    skip_to_keyframe_track_ = -1;
+    skipped_blocks_ = 0;
 
-    long long target_track_num = track_map_.begin()->first;
-
+    const mkvparser::Track* track = tracks->GetTrackByNumber(target_track_num);
     const mkvparser::Cues* cues = segment_->GetCues();
 
-    // Convert timestamp to nanoseconds for Matroska seek.
-    // If stream_idx < 0, timestamp is in microseconds; otherwise it's in track time base.
-    long long target_ns;
-    if (stream_idx < 0) {
-      // timestamp is in microseconds, convert to nanoseconds
-      target_ns = timestamp * 1'000LL;
-    } else {
-      // timestamp is in track time base (timecode_scale units), convert to nanoseconds
-      target_ns = timestamp * timecode_scale_;
+    const bool positioned = cues && track && canReachClusterByPosition() &&
+                            seekWithCues(*cues, *track, target_ns, mode);
+    if (!positioned) {
+      if (const OMError err = seekByClusterScan(target_ns, mode); err != OM_SUCCESS)
+        return err;
     }
 
-    if (cues) {
-      while (!cues->DoneParsing()) {
-        cues->LoadCuePoint();
-      }
-
-      const mkvparser::Tracks* tracks = segment_->GetTracks();
-      const mkvparser::Track* track = tracks->GetTrackByNumber(target_track_num);
-
-      const mkvparser::CuePoint* cue_point = nullptr;
-      const mkvparser::CuePoint::TrackPosition* track_pos = nullptr;
-
-      if (cues->Find(target_ns, track, cue_point, track_pos) && track_pos) {
-        const long long abs_pos =
-            segment_->m_start + static_cast<long long>(track_pos->m_pos);
-        current_cluster_ = segment_->FindOrPreloadCluster(abs_pos);
-        next_cluster_pos_ = abs_pos;
-      } else {
-        current_cluster_ = segment_->GetFirst();
-        next_cluster_pos_ = 0;
-      }
-    } else {
-      current_cluster_ = segment_->GetFirst();
-      next_cluster_pos_ = 0;
-
-      while (current_cluster_ && !current_cluster_->EOS()) {
-        const long long cluster_ns = current_cluster_->GetTimeCode() * timecode_scale_;
-        if (cluster_ns >= target_ns) break;
-        current_cluster_ = segment_->GetNext(current_cluster_);
-      }
+    // Matroska indexes clusters; only DONT_SYNC asks for finer than that.
+    if (mode == SeekMode::DONT_SYNC) {
+      skipToNearestBlock(target_ns, target_track_num);
+    } else if (const auto it = track_map_.find(static_cast<int32_t>(target_track_num)); it != track_map_.end()) {
+      skip_to_keyframe_track_ = it->second;
     }
 
-    current_block_entry_ = nullptr;
     return OM_SUCCESS;
   }
 
 private:
+  // The parser cannot continue past a cluster reached by position unless it knows where the
+  // segment ends; one of unknown size has to be walked in order.
+  auto canReachClusterByPosition() const -> bool { return segment_->m_size >= 0; }
+
+  // The parser only picks up cues before the first cluster, where playback muxers never put
+  // them. Unread, seeking walks clusters from the start: tens of seconds on a long film.
+  void loadCues() {
+    if (segment_->GetCues() != nullptr) return;
+
+    const mkvparser::SeekHead* seek_head = segment_->GetSeekHead();
+    if (seek_head == nullptr) return;
+
+    for (int i = 0; i < seek_head->GetCount(); ++i) {
+      const mkvparser::SeekHead::Entry* entry = seek_head->GetEntry(i);
+      if (entry == nullptr || static_cast<uint64_t>(entry->id) != MKV_CUES) continue;
+
+      // Both the seek head's positions and ParseCues() count from the start of
+      // the segment payload, so the offset goes across as it was read.
+      long long pos = 0;
+      long len = 0;
+      if (segment_->ParseCues(entry->pos, pos, len) == 0) return;
+    }
+  }
+
+  // A preloaded cluster is outside LoadCluster()'s sequential parse, so only GetNext() knows
+  // what follows. Null means exhausted.
+  auto advanceCluster(const mkvparser::Cluster* cluster)
+      -> Result<const mkvparser::Cluster*, OMError> {
+    const mkvparser::Cluster* next = segment_->GetNext(cluster);
+
+    while (next && next->EOS()) {
+      long long load_pos = 0;
+      long load_size = 0;
+      const long rc = segment_->LoadCluster(load_pos, load_size);
+      if (rc < 0) return Err(OM_FORMAT_PARSE_FAILED);
+      if (rc > 0) {
+        next = nullptr;
+        break;
+      }
+      next = segment_->GetNext(cluster);
+    }
+
+    return Ok(next);
+  }
+
+  // False when the cues cannot answer the seek and the caller should scan.
+  auto seekWithCues(const mkvparser::Cues& cues, const mkvparser::Track& track,
+                    long long target_ns, SeekMode mode) -> bool {
+    // A damaged element leaves the parse position untouched, which DoneParsing()
+    // alone never escapes.
+    while (!cues.DoneParsing()) {
+      if (!cues.LoadCuePoint()) break;
+    }
+
+    // Cues::Find() only ever returns the cue at or before the target, and cue
+    // points need not index every track.
+    const mkvparser::CuePoint::TrackPosition* prev_pos = nullptr;
+    const mkvparser::CuePoint::TrackPosition* next_pos = nullptr;
+    long long prev_ns = 0;
+    long long next_ns = 0;
+
+    for (const mkvparser::CuePoint* cp = cues.GetFirst(); cp != nullptr;
+         cp = cues.GetNext(cp)) {
+      const mkvparser::CuePoint::TrackPosition* tp = cp->Find(&track);
+      if (!tp) continue;
+
+      const long long cue_ns = cp->GetTime(segment_.get());
+      if (cue_ns <= target_ns) {
+        prev_pos = tp;
+        prev_ns = cue_ns;
+      } else {
+        next_pos = tp;
+        next_ns = cue_ns;
+        break;
+      }
+    }
+
+    const mkvparser::CuePoint::TrackPosition* chosen = nullptr;
+    switch (mode) {
+      case SeekMode::PREVIOUS_SYNC:
+      case SeekMode::DONT_SYNC:
+        chosen = prev_pos ? prev_pos : next_pos;
+        break;
+
+      case SeekMode::NEXT_SYNC:
+        // A cue on the target already is the next sync point.
+        chosen = (prev_pos && prev_ns == target_ns) ? prev_pos : next_pos;
+        if (!chosen && prev_pos) {
+          current_cluster_ = nullptr; // past the last sync point
+          return true;
+        }
+        break;
+
+      case SeekMode::CLOSEST_SYNC:
+        if (prev_pos && next_pos) {
+          chosen = (target_ns - prev_ns <= next_ns - target_ns) ? prev_pos : next_pos;
+        } else {
+          chosen = prev_pos ? prev_pos : next_pos;
+        }
+        break;
+    }
+
+    if (!chosen) return false;
+
+    // CueClusterPosition and FindOrPreloadCluster() are both relative to the
+    // start of the segment payload, so adding m_start would count it twice.
+    current_cluster_ = segment_->FindOrPreloadCluster(chosen->m_pos);
+    return current_cluster_ != nullptr;
+  }
+
+  // A cluster found by looking for one, and what its timecode turned out to be.
+  struct ClusterProbe {
+    const mkvparser::Cluster* cluster = nullptr;
+    long long position = -1; // relative to the start of the segment payload
+    long long time_ns = -1;
+  };
+
+  // A cluster id is four ordinary bytes and turns up in frame data, so a candidate counts once
+  // its header and a block entry have been read.
+  auto probeCluster(long long from, long long end) -> ClusterProbe {
+    static constexpr uint8_t CLUSTER_ID[4] = {0x1F, 0x43, 0xB6, 0x75};
+    static constexpr size_t WINDOW = 256 * 1024;
+
+    long long total = 0;
+    long long avail = 0;
+    if (from < 0 || mkv_reader_->Length(&total, &avail) < 0 || total < 0) return {};
+
+    const long long segment_start = segment_->m_start;
+    const long long stop = std::min(segment_start + end, total);
+
+    std::vector<uint8_t> window(WINDOW + sizeof(CLUSTER_ID) - 1);
+
+    for (long long at = segment_start + from; at + static_cast<long long>(sizeof(CLUSTER_ID)) <= stop;) {
+      const auto size = static_cast<size_t>(std::min<long long>(static_cast<long long>(window.size()), stop - at));
+      if (mkv_reader_->Read(at, static_cast<long>(size), window.data()) < 0) break;
+
+      for (size_t i = 0; i + sizeof(CLUSTER_ID) <= size; ++i) {
+        if (memcmp(window.data() + i, CLUSTER_ID, sizeof(CLUSTER_ID)) != 0) continue;
+
+        const long long position = at + static_cast<long long>(i) - segment_start;
+        long long parsed_pos = 0;
+        long parsed_len = 0;
+        if (mkvparser::Cluster::HasBlockEntries(segment_.get(), position, parsed_pos, parsed_len) <= 0) continue;
+
+        const mkvparser::Cluster* cluster = segment_->FindOrPreloadCluster(position);
+        if (cluster == nullptr || cluster->EOS()) continue;
+        const long long time_ns = cluster->GetTime();
+        if (time_ns < 0) continue;
+
+        return {cluster, position, time_ns};
+      }
+
+      // Each window overlaps the next by the length of the id, so one lying
+      // across the boundary is still found.
+      at += static_cast<long long>(size) - (sizeof(CLUSTER_ID) - 1);
+    }
+
+    return {};
+  }
+
+  // Without cues, walking costs the whole file. Positions and timecodes rise together, which
+  // is all a binary search needs.
+  auto seekByClusterScan(long long target_ns, SeekMode mode) -> OMError {
+    if (!canReachClusterByPosition()) return seekByClusterWalk(target_ns, mode);
+
+    const mkvparser::Cluster* first = segment_->GetFirst();
+    if (first == nullptr || first->EOS()) return OM_FORMAT_PARSE_FAILED;
+
+    long long total = 0;
+    long long avail = 0;
+    if (mkv_reader_->Length(&total, &avail) < 0 || total < 0) return OM_IO_SEEK_FAILED;
+
+    const long long first_ns = first->GetTime();
+    if (first_ns < 0) return OM_FORMAT_PARSE_FAILED;
+
+    const mkvparser::Cluster* prev = nullptr;
+    const mkvparser::Cluster* next = nullptr;
+    long long prev_ns = 0;
+    long long next_ns = 0;
+
+    if (first_ns <= target_ns) {
+      prev = first;
+      prev_ns = first_ns;
+    } else {
+      next = first;
+      next_ns = first_ns;
+    }
+
+    // Below `lo` is at or before the target, at or above `hi` after it.
+    long long lo = first->GetPosition() + 1;
+    long long hi = (segment_->m_size >= 0) ? segment_->m_size : total - segment_->m_start;
+
+    while (lo < hi) {
+      const long long mid = lo + (hi - lo) / 2;
+      const ClusterProbe probe = probeCluster(mid, hi);
+      if (probe.cluster == nullptr) {
+        // No header in the upper half: whatever answers the seek is below it.
+        hi = mid;
+        continue;
+      }
+
+      if (probe.time_ns <= target_ns) {
+        prev = probe.cluster;
+        prev_ns = probe.time_ns;
+        lo = probe.position + 1;
+      } else {
+        next = probe.cluster;
+        next_ns = probe.time_ns;
+        hi = probe.position;
+      }
+    }
+
+    chooseCluster(prev, prev_ns, next, next_ns, target_ns, mode);
+    return OM_SUCCESS;
+  }
+
+  // A segment still being written cannot be entered at a position; what exists bounds the cost.
+  auto seekByClusterWalk(long long target_ns, SeekMode mode) -> OMError {
+    const mkvparser::Cluster* prev = nullptr;
+    const mkvparser::Cluster* next = nullptr;
+    long long prev_ns = 0;
+    long long next_ns = 0;
+
+    for (const mkvparser::Cluster* cluster = segment_->GetFirst();
+         cluster && !cluster->EOS();) {
+      const long long timecode = cluster->GetTimeCode();
+      if (timecode < 0) break; // the cluster could not be loaded
+
+      const long long cluster_ns = timecode * timecode_scale_;
+      if (cluster_ns > target_ns) {
+        next = cluster;
+        next_ns = cluster_ns;
+        break;
+      }
+
+      prev = cluster;
+      prev_ns = cluster_ns;
+
+      auto advanced = advanceCluster(cluster);
+      if (advanced.isErr()) return std::move(advanced).unwrapErr();
+      cluster = advanced.unwrap();
+    }
+
+    chooseCluster(prev, prev_ns, next, next_ns, target_ns, mode);
+    return OM_SUCCESS;
+  }
+
+  // Null means the seek ran off the end, which readPacket() reports as end of file.
+  void chooseCluster(const mkvparser::Cluster* prev, long long prev_ns, const mkvparser::Cluster* next,
+                     long long next_ns, long long target_ns, SeekMode mode) {
+    switch (mode) {
+      case SeekMode::NEXT_SYNC:
+        current_cluster_ = (prev && prev_ns == target_ns) ? prev : next;
+        break;
+
+      case SeekMode::CLOSEST_SYNC:
+        if (prev && next) {
+          current_cluster_ = (target_ns - prev_ns <= next_ns - target_ns) ? prev : next;
+        } else {
+          current_cluster_ = prev ? prev : next;
+        }
+        break;
+
+      default: // PREVIOUS_SYNC, DONT_SYNC
+        current_cluster_ = prev ? prev : next;
+        break;
+    }
+  }
+
+  // DONT_SYNC wants the nearest block, not the nearest sync point, and only the
+  // cluster it sits in is indexed.
+  void skipToNearestBlock(long long target_ns, long long track_num) {
+    const mkvparser::Cluster* cluster = current_cluster_;
+
+    const mkvparser::Cluster* best_cluster = nullptr;
+    const mkvparser::BlockEntry* best_entry = nullptr;
+    long long best_delta = std::numeric_limits<long long>::max();
+
+    bool finished = false;
+    while (!finished && cluster && !cluster->EOS()) {
+      const mkvparser::BlockEntry* entry = nullptr;
+      if (cluster->GetFirst(entry) < 0) break;
+
+      while (entry && !entry->EOS()) {
+        const mkvparser::Block* block = entry->GetBlock();
+        if (block && block->GetTrackNumber() == track_num) {
+          const long long block_ns = block->GetTime(cluster);
+          const long long delta = std::llabs(block_ns - target_ns);
+          if (delta < best_delta) {
+            best_delta = delta;
+            best_entry = entry;
+            best_cluster = cluster;
+          } else if (block_ns > target_ns) {
+            finished = true; // past the target and no longer improving
+            break;
+          }
+        }
+
+        const mkvparser::BlockEntry* following = nullptr;
+        if (cluster->GetNext(entry, following) < 0) {
+          finished = true;
+          break;
+        }
+        entry = following;
+      }
+
+      if (finished) break;
+
+      auto advanced = advanceCluster(cluster);
+      if (advanced.isErr()) break;
+      cluster = advanced.unwrap();
+    }
+
+    if (!best_entry) return;
+
+    current_cluster_ = best_cluster;
+    current_block_entry_ = best_entry;
+    resume_at_entry_ = true;
+  }
+
   auto readFrameFromCurrentBlock() -> Result<Packet, OMError> {
     const mkvparser::Block::Frame& frame =
         current_block_->GetFrame(current_frame_index_++);
 
-    Packet pkt;
-    pkt.allocate(static_cast<size_t>(frame.len));
+    const auto bsf = bsf_.find(current_stream_index_);
+    const BitStreamFilter* filter = bsf != bsf_.end() ? bsf->second.get() : nullptr;
+    const std::span<const uint8_t> prefix = (filter && current_is_keyframe_)
+                                                ? filter->keyframePrefix()
+                                                : std::span<const uint8_t> {};
 
-    if (frame.Read(mkv_reader_.get(), pkt.bytes.data()) < 0)
+    Packet pkt;
+    pkt.allocate(prefix.size() + static_cast<size_t>(frame.len));
+    if (frame.Read(mkv_reader_.get(), pkt.bytes.data() + prefix.size()) < 0)
       return Err(OM_FORMAT_PARSE_FAILED);
+
+    if (filter) {
+      const std::span<uint8_t> payload = pkt.bytes.subspan(prefix.size());
+      if (const auto filtered_size = filter->filterInPlace(payload)) {
+        pkt.bytes = pkt.bytes.first(prefix.size() + *filtered_size);
+      } else if (const auto filtered = filter->filter(payload); !filtered.bytes.empty()) {
+        Packet reframed;
+        reframed.allocate(prefix.size() + filtered.bytes.size());
+        std::memcpy(reframed.bytes.data() + prefix.size(), filtered.bytes.data(), filtered.bytes.size());
+        pkt.buffer = std::move(reframed.buffer);
+        pkt.bytes = reframed.bytes;
+      }
+    }
+    if (!prefix.empty()) std::memcpy(pkt.bytes.data(), prefix.data(), prefix.size());
 
     pkt.pts = current_timestamp_tc_;
     pkt.dts = current_timestamp_tc_;
@@ -389,9 +884,12 @@ private:
         const unsigned char* cp = t->GetCodecPrivate(cp_size);
         if (cp && cp_size) {
           track.extradata.assign(cp, cp + cp_size);
+          applyNalDecoderConfig(track, next_index);
         }
 
+        applyColour(vt, track);
         parseDolbyVisionBlockAdditionMapping(t, track);
+        applyTrackMetadata(t, track);
 
         tracks_.push_back(track);
         track_map_[static_cast<int32_t>(t->GetNumber())] = next_index++;
@@ -405,6 +903,17 @@ private:
         track.time_base = mkv_time_base;
         track.format.type = OM_MEDIA_AUDIO;
         track.format.codec_id = mkvCodecIdToOMCodec(t->GetCodecId());
+        if (const char* cid = t->GetCodecId()) {
+          if (strcmp(cid, "A_DTS/LOSSLESS") == 0) {
+            track.format.profile = OM_PROFILE_DTS_HD_MA;
+          } else if (strcmp(cid, "A_DTS/EXPRESS") == 0) {
+            track.format.profile = OM_PROFILE_DTS_EXPRESS;
+          } else if (strcmp(cid, "A_DTS/HD") == 0) {
+            track.format.profile = OM_PROFILE_DTS_HD_HRA;
+          } else if (strcmp(cid, "A_DTS") == 0) {
+            track.format.profile = OM_PROFILE_DTS;
+          }
+        }
         track.format.audio.sample_rate = static_cast<uint32_t>(at->GetSamplingRate());
         track.format.audio.channels = static_cast<uint32_t>(at->GetChannels());
         track.format.audio.bit_depth = static_cast<uint32_t>(at->GetBitDepth());
@@ -415,12 +924,462 @@ private:
           track.extradata.assign(cp, cp + cp_size);
         }
 
+        applyTrackMetadata(t, track);
+
+        tracks_.push_back(track);
+        track_map_[static_cast<int32_t>(t->GetNumber())] = next_index++;
+      } else if (type == mkvparser::Track::kSubtitle) {
+        Track track {};
+        track.index = next_index;
+        track.id = static_cast<int32_t>(t->GetNumber());
+        track.time_base = mkv_time_base;
+        track.format.type = OM_MEDIA_SUBTITLE;
+        track.format.codec_id = mkvCodecIdToOMCodec(t->GetCodecId());
+
+        size_t cp_size = 0;
+        const unsigned char* cp = t->GetCodecPrivate(cp_size);
+        if (cp && cp_size) {
+          track.extradata.assign(cp, cp + cp_size);
+        }
+
+        applyTrackMetadata(t, track);
+
         tracks_.push_back(track);
         track_map_[static_cast<int32_t>(t->GetNumber())] = next_index++;
       }
     }
 
     return OM_SUCCESS;
+  }
+
+  // Frames are length-prefixed NAL units but decoders here take Annex-B, so the extradata
+  // becomes parameter sets and frames get a filter.
+  void applyNalDecoderConfig(Track& track, int32_t stream_index) {
+    // Some muxers store the parameter sets as a plain Annex-B stream instead of
+    // a configuration record; those frames are already Annex-B too.
+    if (isAnnexBBitstream(track.extradata)) return;
+
+    std::optional<NalDecoderConfig> config;
+    switch (track.format.codec_id) {
+      case OM_CODEC_H264: config = parseAvcDecoderConfig(track.extradata); break;
+      case OM_CODEC_H265: config = parseHevcDecoderConfig(track.extradata); break;
+      case OM_CODEC_VVC: config = parseVvcDecoderConfig(track.extradata); break;
+      default: return;
+    }
+    if (!config || config->annexb_extradata.empty()) return;
+
+    if (config->profile_idc) {
+      track.format.profile = config->constrained_baseline
+                                 ? OM_PROFILE_H264_CONSTRAINED_BASELINE
+                                 : static_cast<OMProfile>(config->profile_idc);
+    }
+
+    track.extradata = config->annexb_extradata;
+    bsf_[stream_index] = std::make_unique<AnnexBFilter>(
+        config->nal_length_size, std::move(config->annexb_extradata));
+  }
+
+  // Matroska stores chromaticities and luminance as floats; the pipeline uses SEI fixed point.
+  static void applyColour(const mkvparser::VideoTrack* vt, Track& track) {
+    const mkvparser::Colour* colour = vt->GetColour();
+    if (!colour) return;
+
+    auto& video = track.format.video;
+    const long long absent = mkvparser::Colour::kValueNotPresent;
+
+    if (colour->matrix_coefficients != absent) {
+      video.color_space = color_codes::colorSpaceFromMatrix(
+          static_cast<uint32_t>(colour->matrix_coefficients));
+    }
+    if (colour->transfer_characteristics != absent) {
+      video.transfer_char = color_codes::transferFromCode(
+          static_cast<uint32_t>(colour->transfer_characteristics));
+    }
+    if (colour->primaries != absent) {
+      video.color_primaries = color_codes::primariesFromCode(
+          static_cast<uint32_t>(colour->primaries));
+      // Files that name the primaries but not the matrix are common; the
+      // matrix that normally accompanies them is a better guess than BT.709.
+      if (colour->matrix_coefficients == absent) {
+        video.color_space = color_codes::colorSpaceFromPrimaries(
+            static_cast<uint32_t>(colour->primaries));
+      }
+    }
+    if (colour->range != absent) {
+      // 0 unspecified, 1 broadcast (limited), 2 full, 3 defined by the matrix.
+      switch (colour->range) {
+        case 1: video.color_range = OM_COLOR_RANGE_LIMITED; break;
+        case 2: video.color_range = OM_COLOR_RANGE_FULL; break;
+        default: break;
+      }
+    }
+
+    auto& cll = video.content_light_level;
+    if (colour->max_cll != absent && colour->max_cll > 0) {
+      cll.max_content_light_level = static_cast<uint16_t>(colour->max_cll);
+      cll.has_value = true;
+    }
+    if (colour->max_fall != absent && colour->max_fall > 0) {
+      cll.max_pic_average_light_level = static_cast<uint16_t>(colour->max_fall);
+      cll.has_value = true;
+    }
+
+    const mkvparser::MasteringMetadata* mm = colour->mastering_metadata;
+    if (!mm) return;
+
+    // 0.00002 chromaticity and 0.0001 cd/m^2 units, SEI order: green, blue, red.
+    auto chromaticity = [](const mkvparser::PrimaryChromaticity* c,
+                           uint16_t (&out)[2]) -> bool {
+      if (!c || c->x == mkvparser::MasteringMetadata::kValueNotPresent ||
+          c->y == mkvparser::MasteringMetadata::kValueNotPresent) {
+        return false;
+      }
+      out[0] = static_cast<uint16_t>(c->x * 50000.0f + 0.5f);
+      out[1] = static_cast<uint16_t>(c->y * 50000.0f + 0.5f);
+      return true;
+    };
+
+    auto& md = video.mastering_display;
+    bool any = false;
+    any |= chromaticity(mm->g, md.display_primaries[0]);
+    any |= chromaticity(mm->b, md.display_primaries[1]);
+    any |= chromaticity(mm->r, md.display_primaries[2]);
+    any |= chromaticity(mm->white_point, md.white_point);
+
+    if (mm->luminance_max != mkvparser::MasteringMetadata::kValueNotPresent) {
+      md.max_display_mastering_luminance =
+          static_cast<uint32_t>(mm->luminance_max * 10000.0f + 0.5f);
+      any = true;
+    }
+    if (mm->luminance_min != mkvparser::MasteringMetadata::kValueNotPresent) {
+      md.min_display_mastering_luminance =
+          static_cast<uint32_t>(mm->luminance_min * 10000.0f + 0.5f);
+      any = true;
+    }
+    md.has_value = any;
+  }
+
+  // Reads an element's bytes through the same reader mkvparser uses. Returns an
+  // empty buffer when the range is unreadable or implausibly large.
+  auto readElement(long long start, long long size) -> std::vector<uint8_t> {
+    constexpr long long MAX_ELEMENT_SIZE = 64LL * 1024 * 1024;
+    if (!mkv_reader_ || start < 0 || size <= 0 || size > MAX_ELEMENT_SIZE) return {};
+
+    std::vector<uint8_t> buffer(static_cast<size_t>(size));
+    if (mkv_reader_->Read(start, static_cast<long>(buffer.size()), buffer.data()) != 0) {
+      return {};
+    }
+    return buffer;
+  }
+
+  // mkvparser exposes all but the date, so the element is walked for that.
+  void parseSegmentInfoMetadata() {
+    const mkvparser::SegmentInfo* info = segment_->GetInfo();
+    if (!info) return;
+
+    if (const char* title = info->GetTitleAsUTF8(); title && *title) {
+      metadata_.setString(TITLE, std::string_view(title));
+    }
+    // The writing application is the one that produced the file; the muxing
+    // library underneath it is a less useful answer, so it only fills in.
+    const char* writing_app = info->GetWritingAppAsUTF8();
+    if (!writing_app || !*writing_app) writing_app = info->GetMuxingAppAsUTF8();
+    if (writing_app && *writing_app) {
+      metadata_.setString(ENCODER, std::string_view(writing_app));
+    }
+
+    const auto buffer = readElement(info->m_start, info->m_size);
+    if (buffer.empty()) return;
+
+    size_t pos = 0;
+    while (pos < buffer.size()) {
+      const auto child = nextEbmlElement(buffer, pos);
+      if (!child) return;
+      if (child->id != MKV_DATE_UTC) continue;
+
+      const auto payload = std::span<const uint8_t>(buffer).subspan(
+          child->payload, child->end - child->payload);
+      // DateUTC records when the file was written. The release date of the
+      // content is a tag, and the two must not overwrite each other.
+      if (auto created = ebmlDateToIso(payload); !created.empty()) {
+        metadata_.setString(CREATION_TIME, created);
+      }
+      return;
+    }
+  }
+
+  // mkvparser parses SimpleTags but drops the targets, so the element is walked here.
+  void parseTagsMetadata() {
+    const mkvparser::Tags* tags = segment_->GetTags();
+    if (!tags) return;
+
+    const auto buffer = readElement(tags->m_start, tags->m_size);
+    if (buffer.empty()) return;
+
+    const auto root = std::span<const uint8_t>(buffer);
+    size_t pos = 0;
+    while (pos < root.size()) {
+      const auto tag = nextEbmlElement(root, pos);
+      if (!tag) return;
+      if (tag->id != MKV_TAG) continue;
+      applyTag(root.subspan(tag->payload, tag->end - tag->payload));
+    }
+  }
+
+  void applyTag(std::span<const uint8_t> tag) {
+    uint64_t target_type = 0;
+    uint64_t track_uid = 0;
+
+    // Targets comes first in every file worth reading, but the element order is
+    // not guaranteed, so the targets are collected before anything is applied.
+    size_t pos = 0;
+    while (pos < tag.size()) {
+      const auto child = nextEbmlElement(tag, pos);
+      if (!child) return;
+      if (child->id != MKV_TARGETS) continue;
+
+      const auto targets = tag.subspan(child->payload, child->end - child->payload);
+      size_t target_pos = 0;
+      while (target_pos < targets.size()) {
+        const auto item = nextEbmlElement(targets, target_pos);
+        if (!item) break;
+        const auto payload = targets.subspan(item->payload, item->end - item->payload);
+        if (item->id == MKV_TARGET_TYPE_VALUE) {
+          target_type = readEbmlUInt(payload).value_or(0);
+        } else if (item->id == MKV_TAG_TRACK_UID) {
+          track_uid = readEbmlUInt(payload).value_or(0);
+        }
+      }
+    }
+
+    // A UID of zero, or one naming a track that was not published, means the
+    // tag belongs to the file as a whole.
+    Dictionary* target = &metadata_;
+    if (track_uid != 0) {
+      target = metadataForTrackUid(track_uid);
+      if (!target) return;
+    }
+
+    pos = 0;
+    while (pos < tag.size()) {
+      const auto child = nextEbmlElement(tag, pos);
+      if (!child) return;
+      if (child->id != MKV_SIMPLE_TAG) continue;
+      applySimpleTag(tag.subspan(child->payload, child->end - child->payload), *target,
+                     target_type);
+    }
+  }
+
+  void applySimpleTag(std::span<const uint8_t> simple_tag, Dictionary& target,
+                      uint64_t target_type) {
+    std::string name;
+    std::string value;
+    bool has_value = false;
+
+    size_t pos = 0;
+    while (pos < simple_tag.size()) {
+      const auto child = nextEbmlElement(simple_tag, pos);
+      if (!child) return;
+      const auto payload = simple_tag.subspan(child->payload, child->end - child->payload);
+
+      if (child->id == MKV_TAG_NAME) {
+        name = ebmlString(payload);
+      } else if (child->id == MKV_TAG_STRING) {
+        value = ebmlString(payload);
+        has_value = true;
+      }
+      // Nested SimpleTags qualify their parent rather than standing alone, and
+      // there is nowhere to express that, so they are left out.
+    }
+
+    if (name.empty() || !has_value || value.empty()) return;
+
+    // Dictionary keys are non-owning views, so only the predefined constants
+    // can be stored; a tag outside the vocabulary has no key to live under.
+    const Key* key = metadataKeyForTagName(name, target_type);
+    if (!key) return;
+
+    if (isNumericMetadataKey(*key)) {
+      if (const int32_t number = std::atoi(value.c_str()); number > 0) {
+        target.setInt32(*key, number);
+      }
+      return;
+    }
+    target.setString(*key, value);
+  }
+
+  auto metadataForTrackUid(uint64_t uid) -> Dictionary* {
+    const mkvparser::Tracks* tracks = segment_->GetTracks();
+    if (!tracks) return nullptr;
+
+    for (unsigned long i = 0; i < tracks->GetTracksCount(); ++i) {
+      const mkvparser::Track* t = tracks->GetTrackByIndex(i);
+      if (!t || t->GetUid() != uid) continue;
+
+      const auto it = track_map_.find(static_cast<int32_t>(t->GetNumber()));
+      if (it == track_map_.end()) return nullptr;
+      return &tracks_[static_cast<size_t>(it->second)].metadata;
+    }
+    return nullptr;
+  }
+
+  // mkvparser skips Attachments. Headers only, so stepping over clusters costs one read each.
+  void parseAttachments() {
+    if (!mkv_reader_ || segment_->m_size <= 0) return;
+
+    const long long segment_end = segment_->m_start + segment_->m_size;
+    long long pos = segment_->m_start;
+
+    while (pos < segment_end) {
+      uint8_t header[16] = {};
+      const auto want = static_cast<long>(
+          std::min<long long>(sizeof(header), segment_end - pos));
+      if (want <= 0 || mkv_reader_->Read(pos, want, header) != 0) return;
+
+      size_t cursor = 0;
+      const auto span = std::span<const uint8_t>(header, static_cast<size_t>(want));
+      const auto id = readEbmlVint(span, cursor, false);
+      const auto size = readEbmlVint(span, cursor, true);
+      if (!id || !size) return;
+
+      const long long payload = pos + static_cast<long long>(cursor);
+      if (*size > static_cast<uint64_t>(segment_end - payload)) return;
+
+      if (*id == MKV_ATTACHMENTS) {
+        applyAttachments(readElement(payload, static_cast<long long>(*size)));
+        return;
+      }
+      pos = payload + static_cast<long long>(*size);
+    }
+  }
+
+  static auto detectFontCodec(std::string_view mime, std::string_view name) -> OMCodecId {
+    std::string lower_mime;
+    lower_mime.reserve(mime.size());
+    for (char c : mime) lower_mime.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+    std::string lower_name;
+    lower_name.reserve(name.size());
+    for (char c : name) lower_name.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+
+    if (lower_mime == "font/ttf" || lower_mime == "font/sfnt" ||
+        lower_mime == "application/x-truetype-font" || lower_mime == "application/x-font-ttf") {
+      return OM_CODEC_TTF;
+    }
+    if (lower_mime == "font/otf" || lower_mime == "application/vnd.ms-opentype" ||
+        lower_mime == "application/x-font-otf" || lower_mime == "application/x-font-opentype") {
+      return OM_CODEC_OTF;
+    }
+    if (lower_mime == "font/woff" || lower_mime == "application/font-woff" ||
+        lower_mime == "application/x-font-woff") {
+      return OM_CODEC_WOFF;
+    }
+    if (lower_mime == "font/woff2" || lower_mime == "application/font-woff2") {
+      return OM_CODEC_WOFF2;
+    }
+    if (lower_name.ends_with(".ttf") || lower_name.ends_with(".ttc")) return OM_CODEC_TTF;
+    if (lower_name.ends_with(".otf")) return OM_CODEC_OTF;
+    if (lower_name.ends_with(".woff")) return OM_CODEC_WOFF;
+    if (lower_name.ends_with(".woff2")) return OM_CODEC_WOFF2;
+    if (lower_mime.starts_with("font/") || lower_mime.starts_with("application/x-font")) return OM_CODEC_TTF;
+    return OM_CODEC_BIN_DATA;
+  }
+
+  void applyAttachments(const std::vector<uint8_t>& buffer) {
+    if (buffer.empty()) return;
+
+    const auto root = std::span<const uint8_t>(buffer);
+    size_t pos = 0;
+    while (pos < root.size()) {
+      const auto file = nextEbmlElement(root, pos);
+      if (!file) return;
+      if (file->id != MKV_ATTACHED_FILE) continue;
+
+      const auto attachment = root.subspan(file->payload, file->end - file->payload);
+      std::string name;
+      std::string mime;
+      std::span<const uint8_t> data;
+
+      size_t item_pos = 0;
+      while (item_pos < attachment.size()) {
+        const auto item = nextEbmlElement(attachment, item_pos);
+        if (!item) break;
+        const auto payload = attachment.subspan(item->payload, item->end - item->payload);
+
+        if (item->id == MKV_FILE_NAME) {
+          name = ebmlString(payload);
+        } else if (item->id == MKV_FILE_MIME_TYPE) {
+          mime = ebmlString(payload);
+        } else if (item->id == MKV_FILE_DATA) {
+          data = payload;
+        }
+      }
+
+      if (data.empty()) continue;
+
+      if (name.size() >= 5 && tolowerAscii(name.substr(0, 5)) == "cover" && mime.starts_with("image/")) {
+        metadata_.setBinary(COVER_ART, data);
+        metadata_.setString(COVER_ART_MIME, mime);
+      } else {
+        Track att {};
+        att.index = static_cast<int32_t>(tracks_.size());
+        att.format.type = OM_MEDIA_ATTACHMENT;
+        att.format.codec_id = detectFontCodec(mime, name);
+        att.extradata.assign(data.begin(), data.end());
+        att.metadata.setString(FILENAME, name);
+        att.metadata.setString(MIMETYPE, mime);
+        tracks_.push_back(std::move(att));
+      }
+    }
+  }
+
+  static auto tolowerAscii(std::string text) -> std::string {
+    for (char& c : text) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return text;
+  }
+
+  // Unlike MP4's track_enabled, FlagDefault really singles one track out.
+  void applyTrackMetadata(const mkvparser::Track* parser_track, Track& track) {
+    if (const char* name = parser_track->GetNameAsUTF8(); name && *name) {
+      track.metadata.setString(TITLE, std::string_view(name));
+    }
+    // Matroska's Language element defaults to "eng", and mkvmerge leaves it out
+    // of English tracks for that reason; libwebm reports no language at all.
+    const char* language = parser_track->GetLanguage();
+    const std::string_view language_view =
+        (language && *language) ? std::string_view(language) : std::string_view("eng");
+    if (language_view != "und") track.metadata.setString(LANGUAGE, language_view);
+
+    // FlagDefault is 1 unless the file says otherwise; FlagForced is 0.
+    bool flag_default = true;
+    bool flag_forced = false;
+
+    const auto buffer = readElement(parser_track->m_element_start,
+                                    parser_track->m_element_size);
+    if (!buffer.empty()) {
+      size_t pos = 0;
+      if (const auto root = nextEbmlElement(buffer, pos); root && root->id == MKV_TRACK_ENTRY) {
+        const auto entry = std::span<const uint8_t>(buffer).subspan(
+            root->payload, root->end - root->payload);
+        size_t entry_pos = 0;
+        while (entry_pos < entry.size()) {
+          const auto child = nextEbmlElement(entry, entry_pos);
+          if (!child) break;
+          const auto payload = entry.subspan(child->payload, child->end - child->payload);
+          if (child->id == MKV_FLAG_DEFAULT) {
+            flag_default = readEbmlUInt(payload).value_or(1) != 0;
+          } else if (child->id == MKV_FLAG_FORCED) {
+            flag_forced = readEbmlUInt(payload).value_or(0) != 0;
+          }
+        }
+      }
+    }
+
+    auto disposition = static_cast<uint16_t>(track.disposition);
+    if (flag_default) disposition |= OM_DISPOSITION_DEFAULT;
+    if (flag_forced) disposition |= OM_DISPOSITION_FORCED;
+    track.disposition = static_cast<OMDisposition>(disposition);
   }
 
   void parseDolbyVisionBlockAdditionMapping(const mkvparser::Track* parser_track, Track& track) {
@@ -465,7 +1424,8 @@ private:
         }
       }
 
-      if (block_add_type == MKV_BLOCK_ADD_ID_TYPE_DOLBY_VISION) {
+      if (block_add_type == MKV_BLOCK_ADD_ID_TYPE_DVCC ||
+          block_add_type == MKV_BLOCK_ADD_ID_TYPE_DVVC) {
         track.metadata.setBool(DOLBY_VISION_PRESENT, true);
         if (block_add_id) {
           track.metadata.setInt32(DOLBY_VISION_BLOCK_ADD_ID, static_cast<int32_t>(*block_add_id));
@@ -491,10 +1451,22 @@ private:
     if (strcmp(id, "A_AAC") == 0) return OM_CODEC_AAC;
     if (strcmp(id, "A_MPEG/L3") == 0) return OM_CODEC_MP3;
     if (strcmp(id, "A_FLAC") == 0) return OM_CODEC_FLAC;
+    if (strcmp(id, "A_ALAC") == 0) return OM_CODEC_ALAC;
     if (strcmp(id, "A_PCM/INT/LIT") == 0) return OM_CODEC_PCM_S16LE;
     if (strcmp(id, "A_PCM/INT/BIG") == 0) return OM_CODEC_PCM_S16BE;
     if (strcmp(id, "A_AC3") == 0) return OM_CODEC_AC3;
     if (strcmp(id, "A_EAC3") == 0) return OM_CODEC_EAC3;
+    if (strcmp(id, "A_DTS") == 0) return OM_CODEC_DTS;
+    if (strcmp(id, "A_DTS/EXPRESS") == 0) return OM_CODEC_DTS;
+    if (strcmp(id, "A_DTS/LOSSLESS") == 0) return OM_CODEC_DTS;
+    if (strcmp(id, "A_DTS/HD") == 0) return OM_CODEC_DTS;
+
+    if (strcmp(id, "S_TEXT/UTF8") == 0) return OM_CODEC_SUBRIP;
+    if (strcmp(id, "S_TEXT/ASS") == 0) return OM_CODEC_ASS;
+    if (strcmp(id, "S_TEXT/SSA") == 0) return OM_CODEC_SSA;
+    if (strcmp(id, "S_TEXT/WEBVTT") == 0) return OM_CODEC_WEBVTT;
+    if (strcmp(id, "S_HDMV/PGS") == 0) return OM_CODEC_HDMV_PGS;
+    if (strcmp(id, "S_VOBSUB") == 0) return OM_CODEC_VOBSUB;
 
     return OM_CODEC_NONE;
   }
@@ -701,6 +1673,16 @@ public:
       timestamp_ns = 0;
     }
 
+    // libwebm defaults to 30-second clusters. Audio-only cues index those
+    // clusters, so use a one-second interval to keep seeking responsive.
+    // Decide after all tracks were added; video retains its GOP boundaries.
+    if (!writing_started_ &&
+        std::none_of(tracks_.begin(), tracks_.end(), [](const Track& track) {
+          return track.format.type == OM_MEDIA_VIDEO;
+        })) {
+      segment_->set_max_cluster_duration(1'000'000'000ULL);
+    }
+
     const bool is_key = packet.is_keyframe;
 
     if (!segment_->AddFrame(packet.bytes.data(), packet.bytes.size(),
@@ -714,6 +1696,61 @@ public:
   }
 
 private:
+  // Mirror of applyColour on the way out: without this a remux of an HDR10
+  // source would lose everything the Colour element carried.
+  static void writeColour(mkvmuxer::VideoTrack* video_track, const Track& track) {
+    const auto& video = track.format.video;
+    mkvmuxer::Colour colour;
+    bool any = false;
+
+    if (video.color_space != OM_COLOR_SPACE_UNKNOWN) {
+      colour.set_matrix_coefficients(color_codes::matrixFromColorSpace(video.color_space));
+      any = true;
+    }
+    if (video.transfer_char != OM_TRANSFER_UNKNOWN) {
+      colour.set_transfer_characteristics(color_codes::codeFromTransfer(video.transfer_char));
+      any = true;
+    }
+    if (video.color_primaries != OM_PRIMARIES_UNKNOWN) {
+      colour.set_primaries(color_codes::codeFromPrimaries(video.color_primaries));
+      any = true;
+    }
+    if (video.color_range != OM_COLOR_RANGE_UNSPECIFIED) {
+      colour.set_range(video.color_range == OM_COLOR_RANGE_FULL ? 2u : 1u);
+      any = true;
+    }
+
+    if (video.content_light_level.has_value) {
+      colour.set_max_cll(video.content_light_level.max_content_light_level);
+      colour.set_max_fall(video.content_light_level.max_pic_average_light_level);
+      any = true;
+    }
+
+    if (video.mastering_display.has_value) {
+      const auto& md = video.mastering_display;
+      auto chromaticity = [](const uint16_t (&v)[2]) {
+        return mkvmuxer::PrimaryChromaticity(static_cast<float>(v[0]) / 50000.0f,
+                                             static_cast<float>(v[1]) / 50000.0f);
+      };
+      // display_primaries is in SEI order: green, blue, red.
+      const mkvmuxer::PrimaryChromaticity g = chromaticity(md.display_primaries[0]);
+      const mkvmuxer::PrimaryChromaticity b = chromaticity(md.display_primaries[1]);
+      const mkvmuxer::PrimaryChromaticity r = chromaticity(md.display_primaries[2]);
+      const mkvmuxer::PrimaryChromaticity wp = chromaticity(md.white_point);
+
+      mkvmuxer::MasteringMetadata mastering;
+      if (mastering.SetChromaticity(&r, &g, &b, &wp)) {
+        mastering.set_luminance_max(static_cast<float>(md.max_display_mastering_luminance) / 10000.0f);
+        mastering.set_luminance_min(static_cast<float>(md.min_display_mastering_luminance) / 10000.0f);
+        if (colour.SetMasteringMetadata(mastering)) any = true;
+      }
+    }
+
+    // Colour::Valid() rejects out-of-range values; writing an invalid element
+    // would fail the whole segment, so drop it instead.
+    if (any && colour.Valid()) video_track->SetColour(colour);
+  }
+
   auto addVideoTrack(const Track& track) -> uint64_t {
     const uint64_t track_number = segment_->AddVideoTrack(
         track.format.video.width, track.format.video.height, 0);
@@ -751,6 +1788,8 @@ private:
       video_track->set_display_height(track.format.video.height);
     }
 
+    writeColour(video_track, track);
+
     if (const Value* value = track.metadata.get(DOLBY_VISION_BLOCK_ADD_ID)) {
       if (auto block_add_id = value->toInt64(); block_add_id && *block_add_id > 0) {
         video_track->set_max_block_additional_id(static_cast<uint64_t>(*block_add_id));
@@ -775,7 +1814,7 @@ private:
       return 0;
     }
 
-    const char* codec_id = omCodecToMkvCodec(track.format.codec_id);
+    const char* codec_id = omCodecToMkvCodec(track.format.codec_id, track.format.profile);
     if (codec_id) {
       audio_track->set_codec_id(codec_id);
     }
@@ -792,7 +1831,7 @@ private:
     return track_number;
   }
 
-  static auto omCodecToMkvCodec(OMCodecId codec_id) -> const char* {
+  static auto omCodecToMkvCodec(OMCodecId codec_id, OMProfile profile = OM_PROFILE_NONE) -> const char* {
     switch (codec_id) {
       // Video codecs
       case OM_CODEC_VP8:
@@ -821,6 +1860,8 @@ private:
         return "A_MPEG/L3";
       case OM_CODEC_FLAC:
         return "A_FLAC";
+      case OM_CODEC_ALAC:
+        return "A_ALAC";
       case OM_CODEC_PCM_S16LE:
       case OM_CODEC_PCM_S16BE:
       case OM_CODEC_PCM_F32LE:
@@ -829,6 +1870,11 @@ private:
         return "A_AC3";
       case OM_CODEC_EAC3:
         return "A_EAC3";
+      case OM_CODEC_DTS:
+        if (profile == OM_PROFILE_DTS_HD_MA) return "A_DTS/LOSSLESS";
+        if (profile == OM_PROFILE_DTS_EXPRESS) return "A_DTS/EXPRESS";
+        if (profile == OM_PROFILE_DTS_HD_HRA) return "A_DTS/HD";
+        return "A_DTS";
 
       default:
         return nullptr;

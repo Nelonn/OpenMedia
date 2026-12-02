@@ -1,7 +1,13 @@
 #pragma once
 
+#include "parameter_set_table.hpp"
+
 #include <cstddef>
 #include <cstdint>
+
+namespace openmedia {
+class RbspBuffer;
+}
 
 namespace h264 {
 
@@ -168,6 +174,28 @@ struct PPS {
   int second_chroma_qp_index_offset = 0;
 };
 
+// 7.4.3.3. Skipping these left every reference marked in use for ever.
+struct RefPicMarking {
+  int operation = 0; // memory_management_control_operation, 0 terminates
+  int difference_of_pic_nums_minus1 = 0;
+  int long_term_pic_num = 0;
+  int long_term_frame_idx = 0;
+  int max_long_term_frame_idx_plus1 = 0;
+};
+
+inline constexpr int MAX_REF_PIC_MARKINGS = 32;
+
+// 7.3.3.1. VA-API takes reference lists ready-made per slice, so these survive parsing.
+struct RefPicListModification {
+  int modification_of_pic_nums_idc = 3; // 3 terminates the list
+  int abs_diff_pic_num_minus1 = 0;
+  int long_term_pic_num = 0;
+};
+
+// A list holds at most 32 entries (field decoding), and every entry can be
+// moved at most once before the list is full, so this bounds a sane stream.
+inline constexpr int MAX_REF_PIC_LIST_MODIFICATIONS = 32;
+
 struct SliceHeader {
   struct PredWeightTable {
     int luma_log2_weight_denom = 0;
@@ -202,6 +230,12 @@ struct SliceHeader {
   int num_ref_idx_active_override_flag = 0;
   int num_ref_idx_l0_active_minus1 = 0;
   int num_ref_idx_l1_active_minus1 = 0;
+
+  // ref_pic_list_modification(), indexed by list.
+  int ref_pic_list_modification_flag[2] = {};
+  int num_ref_pic_list_modifications[2] = {};
+  RefPicListModification ref_pic_list_modifications[2][MAX_REF_PIC_LIST_MODIFICATIONS] = {};
+
   PredWeightTable pwt = {};
   int cabac_init_idc = 0;
   int slice_qp_delta = 0;
@@ -210,7 +244,16 @@ struct SliceHeader {
   int disable_deblocking_filter_idc = 0;
   int slice_alpha_c0_offset_div2 = 0;
   int slice_beta_offset_div2 = 0;
+  int slice_group_change_cycle = 0;
   int mmco5 = 0;
+
+  // dec_ref_pic_marking()
+  int no_output_of_prior_pics_flag = 0;
+  int long_term_reference_flag = 0;
+  int adaptive_ref_pic_marking_mode_flag = 0;
+  int num_ref_pic_markings = 0;
+  RefPicMarking ref_pic_markings[MAX_REF_PIC_MARKINGS] = {};
+
   int header_bit_size = 0;
 };
 
@@ -240,10 +283,18 @@ struct Bitstream {
   void finish() { offset = size; }
 };
 
+inline constexpr int MAX_SPS_COUNT = 32;
+inline constexpr int MAX_PPS_COUNT = 256;
+using SpsTable = openmedia::video_parser::ParameterSetTable<SPS, MAX_SPS_COUNT>;
+using PpsTable = openmedia::video_parser::ParameterSetTable<PPS, MAX_PPS_COUNT>;
+
 auto find_next_nal(Bitstream& bs) -> bool;
 auto read_nal_header(NALHeader& nal, Bitstream& bs) -> bool;
-auto read_sps(SPS& sps, Bitstream& bs) -> bool;
-auto read_pps(PPS& pps, Bitstream& bs) -> bool;
-auto read_slice_header(SliceHeader& slice, const NALHeader& nal, const PPS pps_table[256], const SPS sps_table[32], Bitstream& bs) -> bool;
+
+// `scratch` is the caller's reusable NAL -> RBSP buffer; see openmedia::RbspBuffer.
+auto read_sps(SPS& sps, Bitstream& bs, openmedia::RbspBuffer& scratch) -> bool;
+// The SPS table is needed for the Table 7-2 fallback rule B scaling lists.
+auto read_pps(PPS& pps, const SpsTable& sps_table, Bitstream& bs, openmedia::RbspBuffer& scratch) -> bool;
+auto read_slice_header(SliceHeader& slice, const NALHeader& nal, const PpsTable& pps_table, const SpsTable& sps_table, Bitstream& bs, openmedia::RbspBuffer& scratch) -> bool;
 
 } // namespace h264

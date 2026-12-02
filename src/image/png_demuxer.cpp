@@ -1,4 +1,5 @@
 #include <cstring>
+#include <image/png_common.hpp>
 #include <util/demuxer_base.hpp>
 #include <util/io_util.hpp>
 #include <openmedia/format_api.hpp>
@@ -44,7 +45,6 @@ public:
       return OM_IO_INVALID_STREAM;
     }
 
-    // Check PNG signature (8 bytes)
     uint8_t signature[8];
     if (input_->read(signature) < 8) {
       return OM_IO_NOT_ENOUGH_DATA;
@@ -57,14 +57,10 @@ public:
 
     data_start_ = 8;
 
-    // Parse IHDR chunk
     uint8_t chunk_header[8];
     if (input_->read(chunk_header) < 8) {
       return OM_IO_NOT_ENOUGH_DATA;
     }
-
-    uint32_t chunk_length = (chunk_header[0] << 24) | (chunk_header[1] << 16) |
-                            (chunk_header[2] << 8) | chunk_header[3];
 
     if (memcmp(chunk_header + 4, "IHDR", 4) != 0) {
       return OM_FORMAT_PARSE_FAILED;
@@ -78,7 +74,6 @@ public:
     // Calculate data size (from after IHDR to IEND)
     data_size_ = input_->size() - input_->tell();
 
-    // Create track
     Track track;
     track.index = 0;
     track.format.type = OM_MEDIA_IMAGE;
@@ -126,7 +121,7 @@ const FormatDescriptor FORMAT_PNG = {
     .name = "png",
     .long_name = "PNG (Portable Network Graphics)",
     .demuxer_factory = [] { return std::make_unique<PNGDemuxer>(); },
-    .muxer_factory = {},
+    .muxer_factory = [] { return createPNGMuxer(); },
 };
 
 } // namespace openmedia

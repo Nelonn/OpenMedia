@@ -7,6 +7,8 @@
 #endif
 
 #if defined(_WIN32)
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
 
@@ -103,7 +105,7 @@ public:
   }
 };
 
-static std::shared_ptr<Logger> LOGGER{std::make_shared<DefaultLogger>()};
+static std::shared_ptr<Logger> LOGGER {std::make_shared<DefaultLogger>()};
 
 void setLogger(std::unique_ptr<Logger>&& logger) {
   std::atomic_store(&LOGGER, std::shared_ptr<Logger>(std::move(logger)));

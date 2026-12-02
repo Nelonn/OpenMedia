@@ -1,6 +1,5 @@
 #pragma once
 
-#include <deque>
 #include <functional>
 #include <openmedia/audio.hpp>
 #include <openmedia/codec_defs.h>
@@ -34,6 +33,7 @@ struct OPENMEDIA_ABI DecoderOptions {
   Rational time_base = {};
   std::span<const uint8_t> extradata;
   Dictionary extra;
+  bool hardware_output = false;
 };
 
 struct OPENMEDIA_ABI DecodingInfo {
@@ -61,12 +61,16 @@ struct OPENMEDIA_ABI ReceivedFrame {
 };
 
 class OPENMEDIA_ABI Decoder {
-  std::deque<Frame> pending_frames_;
+  std::vector<Frame> pending_frames_;
+  size_t next_pending_ = 0;
   bool end_of_stream_sent_ = false;
+
+  auto hasPendingFrames() const noexcept -> bool { return next_pending_ < pending_frames_.size(); }
 
 protected:
   void resetReceiveState() {
     pending_frames_.clear();
+    next_pending_ = 0;
     end_of_stream_sent_ = false;
   }
 
@@ -78,28 +82,28 @@ public:
   virtual auto getInfo() -> std::optional<DecodingInfo> = 0;
 
   virtual auto sendPacket(const Packet& packet) -> OMError {
-    if (!pending_frames_.empty()) return OM_CODEC_NEED_MORE_DATA;
+    if (hasPendingFrames()) return OM_CODEC_NEED_MORE_DATA;
     end_of_stream_sent_ = false;
     auto result = decode(packet);
     if (result.isErr()) return result.unwrapErr();
-    for (auto& frame : result.unwrap()) pending_frames_.push_back(std::move(frame));
+    pending_frames_ = std::move(result).unwrap();
+    next_pending_ = 0;
     return OM_SUCCESS;
   }
 
   virtual auto sendEndOfStream() -> OMError {
-    if (!pending_frames_.empty()) return OM_CODEC_NEED_MORE_DATA;
-    end_of_stream_sent_ = true;
+    if (hasPendingFrames()) return OM_CODEC_NEED_MORE_DATA;
     auto result = decode(Packet {});
     if (result.isErr()) return result.unwrapErr();
-    for (auto& frame : result.unwrap()) pending_frames_.push_back(std::move(frame));
+    pending_frames_ = std::move(result).unwrap();
+    next_pending_ = 0;
+    end_of_stream_sent_ = true;
     return OM_SUCCESS;
   }
 
   virtual auto receiveFrame() -> Result<ReceivedFrame, OMError> {
-    if (!pending_frames_.empty()) {
-      auto frame = std::move(pending_frames_.front());
-      pending_frames_.pop_front();
-      return Ok(ReceivedFrame::frameReady(std::move(frame)));
+    if (hasPendingFrames()) {
+      return Ok(ReceivedFrame::frameReady(std::move(pending_frames_[next_pending_++])));
     }
     if (end_of_stream_sent_) return Ok(ReceivedFrame::endOfStream());
     return Ok(ReceivedFrame::needInput());
@@ -187,14 +191,14 @@ struct OPENMEDIA_ABI VbrLatParams { // VBR_LAT
 };
 
 using RateControlVariant = std::variant<
-    CrfParams,    // CRF
-    CbrParams,    // CBR
-    VbrParams,    // VBR
-    CqpParams,    // CQP
-    AbrParams,    // ABR
-    HqcbrParams,  // HQCBR
-    HqvbrParams,  // HQVBR
-    QvbrParams,   // QVBR
+    CrfParams,   // CRF
+    CbrParams,   // CBR
+    VbrParams,   // VBR
+    CqpParams,   // CQP
+    AbrParams,   // ABR
+    HqcbrParams, // HQCBR
+    HqvbrParams, // HQVBR
+    QvbrParams,  // QVBR
     VbrLatParams // VBR_LAT
     //CrfParams     // ICQ - same shape as CRF, disambiguated by index (or wrap if desired)
     >;
@@ -221,6 +225,8 @@ struct OPENMEDIA_ABI EncoderOptions {
   std::optional<HWDevice> hw_device;
   Dictionary extra;
   RateControlParams rate_control;
+  // Units of the frames' pts, which the packets' pts/dts come back in. Unset is 1/90000.
+  Rational time_base = {};
 };
 
 struct OPENMEDIA_ABI EncodingInfo {
@@ -239,7 +245,15 @@ public:
 
   virtual auto encode(const Frame& frame) -> Result<std::vector<Packet>, OMError> = 0;
 
+  virtual auto finish() -> Result<std::vector<Packet>, OMError> {
+    return Err(OM_COMMON_NOT_IMPLEMENTED);
+  }
+
   virtual auto updateBitrate(const RateControlParams& rc) -> OMError = 0;
+
+  virtual auto requestKeyframe() -> OMError {
+    return OM_COMMON_NOT_SUPPORTED;
+  }
 };
 
 enum CodecFlags : uint8_t {

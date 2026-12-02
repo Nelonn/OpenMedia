@@ -46,6 +46,7 @@ auto LibVA::load() -> bool {
   vaRenderPicture = libva_.getProcAddress<PFN<VAStatus(VADisplay, VAContextID, VABufferID*, int)>>("vaRenderPicture");
   vaEndPicture = libva_.getProcAddress<PFN<VAStatus(VADisplay, VAContextID)>>("vaEndPicture");
   vaSyncSurface = libva_.getProcAddress<PFN<VAStatus(VADisplay, VASurfaceID)>>("vaSyncSurface");
+  vaSyncBuffer = libva_.getProcAddress<PFN<VAStatus(VADisplay, VABufferID, uint64_t)>>("vaSyncBuffer");
   vaQueryConfigProfiles = libva_.getProcAddress<PFN<VAStatus(VADisplay, VAProfile*, int*)>>("vaQueryConfigProfiles");
   vaQueryConfigEntrypoints = libva_.getProcAddress<PFN<VAStatus(VADisplay, VAProfile, VAEntrypoint*, int*)>>("vaQueryConfigEntrypoints");
   vaGetConfigAttributes = libva_.getProcAddress<PFN<VAStatus(VADisplay, VAProfile, VAEntrypoint, VAConfigAttrib*, int)>>("vaGetConfigAttributes");
@@ -58,9 +59,18 @@ auto LibVA::load() -> bool {
   vaDeriveImage = libva_.getProcAddress<PFN<VAStatus(VADisplay, VASurfaceID, VAImage*)>>("vaDeriveImage");
   vaGetImage = libva_.getProcAddress<PFN<VAStatus(VADisplay, VASurfaceID, int, int, unsigned int, unsigned int, VAImageID)>>("vaGetImage");
   vaPutImage = libva_.getProcAddress<PFN<VAStatus(VADisplay, VASurfaceID, VAImageID, int, int, unsigned int, unsigned int, int, int, unsigned int, unsigned int)>>("vaPutImage");
-  vaMapBufferCoded = libva_.getProcAddress<PFN<VAStatus(VADisplay, VABufferID, void**)>>("vaMapBufferCoded"); 
+  vaMaxNumImageFormats = libva_.getProcAddress<PFN<int(VADisplay)>>("vaMaxNumImageFormats");
+  vaQueryVendorString = libva_.getProcAddress<PFN<const char*(VADisplay)>>("vaQueryVendorString");
+  vaQuerySurfaceAttributes = libva_.getProcAddress<PFN<VAStatus(VADisplay, VAConfigID, VASurfaceAttrib*, unsigned int*)>>("vaQuerySurfaceAttributes");
+  vaExportSurfaceHandle = libva_.getProcAddress<PFN<VAStatus(VADisplay, VASurfaceID, uint32_t, uint32_t, void*)>>("vaExportSurfaceHandle");
 
-  if (!vaInitialize || !vaTerminate || !vaCreateConfig || !vaCreateSurfaces || !vaCreateContext || !vaCreateBuffer || !vaRenderPicture || !vaSyncSurface || !vaMaxNumConfigProfiles) {
+  // Not listed: vaSyncBuffer (VA-API 1.9, which falls back to syncing the surface) and
+  // vaExportSurfaceHandle (1.1, only needed to learn the layout DMA-BUF inputs should take).
+  if (!vaInitialize || !vaTerminate || !vaErrorStr || !vaCreateConfig || !vaDestroyConfig || !vaCreateSurfaces ||
+      !vaDestroySurfaces || !vaCreateContext || !vaDestroyContext || !vaCreateBuffer || !vaDestroyBuffer ||
+      !vaMapBuffer || !vaUnmapBuffer || !vaBeginPicture || !vaRenderPicture || !vaEndPicture || !vaSyncSurface ||
+      !vaQueryConfigProfiles || !vaQueryConfigEntrypoints || !vaGetConfigAttributes || !vaMaxNumConfigProfiles ||
+      !vaMaxNumConfigEntrypoints || !vaCreateImage || !vaDestroyImage || !vaDeriveImage || !vaGetImage) {
     return false;
   }
 

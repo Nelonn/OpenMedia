@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <util/dynamic_loader.hpp>
 #include <va/va.h>
@@ -32,6 +33,8 @@ public:
   PFN<VAStatus(VADisplay, VAContextID, VABufferID*, int)> vaRenderPicture = nullptr;
   PFN<VAStatus(VADisplay, VAContextID)> vaEndPicture = nullptr;
   PFN<VAStatus(VADisplay, VASurfaceID)> vaSyncSurface = nullptr;
+  // VA-API 1.9+. Not every driver's input-surface fence covers the coded buffer.
+  PFN<VAStatus(VADisplay, VABufferID, uint64_t)> vaSyncBuffer = nullptr;
   PFN<VAStatus(VADisplay, VAProfile*, int*)> vaQueryConfigProfiles = nullptr;
   PFN<VAStatus(VADisplay, VAProfile, VAEntrypoint*, int*)> vaQueryConfigEntrypoints = nullptr;
   PFN<VAStatus(VADisplay, VAProfile, VAEntrypoint, VAConfigAttrib*, int)> vaGetConfigAttributes = nullptr;
@@ -44,7 +47,11 @@ public:
   PFN<VAStatus(VADisplay, VASurfaceID, VAImage*)> vaDeriveImage = nullptr;
   PFN<VAStatus(VADisplay, VASurfaceID, int, int, unsigned int, unsigned int, VAImageID)> vaGetImage = nullptr;
   PFN<VAStatus(VADisplay, VASurfaceID, VAImageID, int, int, unsigned int, unsigned int, int, int, unsigned int, unsigned int)> vaPutImage = nullptr;
-  PFN<VAStatus(VADisplay, VABufferID, void**)> vaMapBufferCoded = nullptr;
+  PFN<int(VADisplay)> vaMaxNumImageFormats = nullptr;
+  PFN<const char*(VADisplay)> vaQueryVendorString = nullptr;
+  PFN<VAStatus(VADisplay, VAConfigID, VASurfaceAttrib*, unsigned int*)> vaQuerySurfaceAttributes = nullptr;
+  // VA-API 1.1+.
+  PFN<VAStatus(VADisplay, VASurfaceID, uint32_t, uint32_t, void*)> vaExportSurfaceHandle = nullptr;
 
 private:
   LibVA() = default;
@@ -53,7 +60,7 @@ private:
 
   DynamicLoader libva_;
   DynamicLoader libva_drm_;
-  bool loaded_ = false;
+  std::atomic<bool> loaded_ = false;
   std::mutex load_mutex_;
 };
 

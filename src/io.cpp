@@ -1,15 +1,12 @@
 #include <algorithm>
-#include <codecvt>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
-#include <future>
-#include <mutex>
 #include <openmedia/io.hpp>
-#include <thread>
+#include <vector>
 
 #if defined(_WIN32) && !defined(__MINGW32__)
 #define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
 
@@ -29,12 +26,13 @@ static auto utf8_to_wstring(const std::string& str) -> std::wstring {
 class FileInputStream final : public InputStream {
 private:
   std::ifstream file_stream_;
+  std::string path_;
   int64_t size_;
   bool is_open_;
 
 public:
   explicit FileInputStream(const std::string& filename)
-      : size_(0), is_open_(false) {
+      : path_(filename), size_(0), is_open_(false) {
 #if defined(_WIN32) && !defined(__MINGW32__)
     file_stream_.open(utf8_to_wstring(filename), std::ios::in | std::ios::binary);
 #else
@@ -110,6 +108,8 @@ public:
   auto size() const -> int64_t override {
     return size_;
   }
+
+  auto sourcePath() const -> std::string override { return path_; }
 };
 
 class MemoryInputStream final : public InputStream {
@@ -138,7 +138,7 @@ public:
   auto isValid() const -> bool override { return true; }
 
   auto skip(size_t bytes) -> bool override {
-    return seek(bytes, Whence::BEG);
+    return seek(static_cast<int64_t>(bytes), Whence::CUR);
   }
 
   auto canSeek() const -> bool override {
@@ -149,7 +149,7 @@ public:
     int64_t new_pos = 0;
     switch (whence) {
       case Whence::BEG:
-        new_pos = static_cast<size_t>(pos);
+        new_pos = pos;
         break;
       case Whence::CUR:
         new_pos = static_cast<int64_t>(pos_) + pos;

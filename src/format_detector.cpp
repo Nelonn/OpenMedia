@@ -18,6 +18,45 @@ void FormatDetector::addDetector(FormatDetectFn detector) {
   detectors_.push_back(std::move(detector));
 }
 
+// No magic number: the root element may sit behind a BOM, declaration, doctype, comments and
+// whitespace. A prefixed `<dash:MPD` is the same element.
+static auto isDashManifest(std::span<const uint8_t> data) -> bool {
+  size_t i = 0;
+  if (data.size() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) i = 3;
+  while (i < data.size() && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' ||
+                             data[i] == '\n')) {
+    ++i;
+  }
+  if (i >= data.size() || data[i] != '<') return false;
+
+  static constexpr std::string_view ROOT = "MPD";
+  const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+  for (size_t at = text.find(ROOT, i); at != std::string_view::npos;
+       at = text.find(ROOT, at + 1)) {
+    if (at == 0) continue;
+    const char before = text[at - 1];
+    if (before != '<' && before != ':') continue;
+    // The element name ends here; `MPDSomething` is a different element.
+    if (at + ROOT.size() < text.size()) {
+      const char after = text[at + ROOT.size()];
+      const bool name_continues = (after >= 'a' && after <= 'z') ||
+                                  (after >= 'A' && after <= 'Z') ||
+                                  (after >= '0' && after <= '9') || after == '-' || after == '_';
+      if (name_continues) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+// A `.m3u` without `#EXTM3U` is a music player's playlist, not a stream.
+static auto isHlsPlaylist(std::span<const uint8_t> data) -> bool {
+  size_t i = 0;
+  if (data.size() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) i = 3;
+  const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+  return text.substr(i).starts_with("#EXTM3U");
+}
+
 void FormatDetector::addStandardContainers() {
   addDetector([](std::span<const uint8_t> data) -> DetectedFormat {
     const uint32_t v0 = load_u32(data.data());
@@ -35,6 +74,8 @@ void FormatDetector::addStandardContainers() {
     if (v0 == magic_u32(0x00, 0x00, 0x01, 0xBA)) return DetectedFormat::fromContainer(OM_CONTAINER_MPEG_PS);
     if (v0 == 0x47 && data.size() >= 189 && data[188] == 0x47) return DetectedFormat::fromContainer(OM_CONTAINER_MPEG_TS);
     if (v0 == magic_u32(0x30, 0x26, 0xB2, 0x75)) return DetectedFormat::fromContainer(OM_CONTAINER_ASF);
+    if (isDashManifest(data)) return DetectedFormat::fromContainer(OM_CONTAINER_DASH);
+    if (isHlsPlaylist(data)) return DetectedFormat::fromContainer(OM_CONTAINER_HLS);
     if (v0 == magic_u32('F', 'L', 'V', 0x01)) return DetectedFormat::fromContainer(OM_CONTAINER_FLV);
     if (v0 == magic_u32('N', 'U', 'T', 'S')) return DetectedFormat::fromContainer(OM_CONTAINER_NUT);
     return DetectedFormat::unknown();
@@ -55,6 +96,16 @@ static auto skipId3v2(std::span<const uint8_t> data) -> size_t {
   return tag_size;
 }
 
+static auto isMpegAudioFrame(std::span<const uint8_t> data) -> bool {
+  if (data.size() < 3) return false;
+  if (data[0] != 0xFF || (data[1] & 0xE0) != 0xE0) return false;
+  const uint8_t version = (data[1] >> 3) & 0x03;       // 01 is reserved
+  const uint8_t layer = (data[1] >> 1) & 0x03;         // 00 is reserved, and is what ADTS has here
+  const uint8_t bitrate_index = (data[2] >> 4) & 0x0F; // 1111 is invalid
+  const uint8_t rate_index = (data[2] >> 2) & 0x03;    // 11 is reserved
+  return version != 0x01 && layer != 0x00 && bitrate_index != 0x0F && rate_index != 0x03;
+}
+
 void FormatDetector::addStandardAudio() {
   addDetector([](std::span<const uint8_t> data) -> DetectedFormat {
     const uint32_t v0 = load_u32(data.data());
@@ -68,7 +119,7 @@ void FormatDetector::addStandardAudio() {
       }
       return DetectedFormat::fromContainer(OM_CONTAINER_MP3);
     }
-    if ((v0 & 0xFFFE) == 0xFFFA) return DetectedFormat::fromContainer(OM_CONTAINER_MP3);
+    if (isMpegAudioFrame(data)) return DetectedFormat::fromContainer(OM_CONTAINER_MP3);
     if (data.size() >= 8 && load_u32(data.data() + 4) == magic_u32('f', 't', 'y', 'p')) {
       uint32_t v8 = data.size() >= 12 ? load_u32(data.data() + 8) : 0;
       if (v8 == magic_u32('M', '4', 'A', ' ')) return DetectedFormat::fromContainer(OM_CONTAINER_M4A);

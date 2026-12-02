@@ -30,6 +30,8 @@ OM_ENUM(OMPixelFormat, uint32_t) {
     OM_FORMAT_P010 = OM_MAGIC('P010'),
     OM_FORMAT_P012 = OM_MAGIC('P012'),
     OM_FORMAT_P016 = OM_MAGIC('P016'),
+    // Semi-planar 4:2:2, 16-bit samples with the valid bits in the MSBs (P010's 4:2:2 sibling).
+    OM_FORMAT_P216 = OM_MAGIC('P216'),
     OM_FORMAT_YUV420P10 = OM_MAGIC('I010'),
     OM_FORMAT_YUV420P12 = OM_MAGIC('I012'),
     OM_FORMAT_YUV420P16 = OM_MAGIC('I016'),
@@ -39,6 +41,17 @@ OM_ENUM(OMPixelFormat, uint32_t) {
     OM_FORMAT_YUV444P10 = OM_MAGIC('I410'),
     OM_FORMAT_YUV444P12 = OM_MAGIC('I412'),
     OM_FORMAT_YUV444P16 = OM_MAGIC('I416'),
+    // Packed 4:4:4, one sample per pixel, as Direct3D decodes into them:
+    // AYUV bytes V,U,Y,A; Y410 one 32-bit word, U in bits 0-9, Y 10-19, V 20-29;
+    // Y416 16-bit U,Y,V,A with the valid bits in the MSBs.
+    OM_FORMAT_AYUV = OM_MAGIC('AYUV'),
+    OM_FORMAT_Y410 = OM_MAGIC('Y410'),
+    OM_FORMAT_Y416 = OM_MAGIC('Y416'),
+    // Packed 4:2:2, two pixels per Y0 U Y1 V group: 8-bit (YUY2), or 16-bit
+    // samples with the valid bits in the MSBs (Y210 for 10 bits, Y216).
+    OM_FORMAT_YUY2 = OM_MAGIC('YUY2'),
+    OM_FORMAT_Y210 = OM_MAGIC('Y210'),
+    OM_FORMAT_Y216 = OM_MAGIC('Y216'),
     OM_FORMAT_RGB32 = OM_MAGIC('BGR '),
     OM_FORMAT_RGBA64 = OM_MAGIC('RG64'),
     OM_FORMAT_PAL8 = OM_MAGIC('PAL8'),
@@ -67,6 +80,17 @@ OM_ENUM(OMColorRange, uint8_t) {
     OM_COLOR_RANGE_LIMITED = OM_COLOR_RANGE_MPEG,
     OM_COLOR_RANGE_JPEG = 2,
     OM_COLOR_RANGE_FULL = OM_COLOR_RANGE_JPEG,
+};
+
+// Interlacing, named the way the container reports it: the first letter is the
+// field that comes first in coding order, the second the one displayed first.
+OM_ENUM(OMFieldOrder, uint8_t) {
+    OM_FIELD_UNKNOWN = 0,
+    OM_FIELD_PROGRESSIVE = 1,
+    OM_FIELD_TT = 2, // top coded first, top displayed first
+    OM_FIELD_BB = 3, // bottom coded first, bottom displayed first
+    OM_FIELD_TB = 4, // top coded first, bottom displayed first
+    OM_FIELD_BT = 5, // bottom coded first, top displayed first
 };
 
 OM_ENUM(OMTransferCharacteristic, uint8_t) {
@@ -110,8 +134,8 @@ OM_ENUM(OMColorPrimaries, uint8_t) {
 };
 
 struct OPENMEDIA_ABI OMMasteringDisplayMetadata {
-  uint16_t display_primaries[3][2]; // 0.00002 units
-  uint16_t white_point[2];          // 0.00002 units
+  uint16_t display_primaries[3][2];         // 0.00002 units
+  uint16_t white_point[2];                  // 0.00002 units
   uint32_t max_display_mastering_luminance; // 0.0001 units
   uint32_t min_display_mastering_luminance; // 0.0001 units
   bool has_value = false;
@@ -123,9 +147,21 @@ struct OPENMEDIA_ABI OMContentLightLevel {
   bool has_value = false;
 };
 
+// In stored pixels. All zero means "nothing signalled" and "show the whole picture" alike.
+struct OPENMEDIA_ABI OMCrop {
+  uint32_t left;
+  uint32_t top;
+  uint32_t right;
+  uint32_t bottom;
+
+  constexpr auto empty() const noexcept -> bool {
+    return (left | top | right | bottom) == 0;
+  }
+};
+
 namespace openmedia {
 
-static auto getBytesPerPixel(OMPixelFormat fmt, uint8_t plane_idx) noexcept -> uint32_t {
+inline auto getBytesPerPixel(OMPixelFormat fmt, uint8_t plane_idx) noexcept -> uint32_t {
   switch (fmt) {
     case OM_FORMAT_GRAY8:
     case OM_FORMAT_YUV420P:
@@ -146,6 +182,8 @@ static auto getBytesPerPixel(OMPixelFormat fmt, uint8_t plane_idx) noexcept -> u
     case OM_FORMAT_P010:
     case OM_FORMAT_P012:
     case OM_FORMAT_P016:
+    case OM_FORMAT_P216:
+    case OM_FORMAT_YUY2:
     case OM_FORMAT_YUV420P10:
     case OM_FORMAT_YUV420P12:
     case OM_FORMAT_YUV420P16:
@@ -159,8 +197,13 @@ static auto getBytesPerPixel(OMPixelFormat fmt, uint8_t plane_idx) noexcept -> u
     case OM_FORMAT_R8G8B8A8:
     case OM_FORMAT_B8G8R8A8:
     case OM_FORMAT_RGB32:
+    case OM_FORMAT_AYUV:
+    case OM_FORMAT_Y410:
+    case OM_FORMAT_Y210:
+    case OM_FORMAT_Y216:
       return 4;
     case OM_FORMAT_RGBA64:
+    case OM_FORMAT_Y416:
       return 8;
     case OM_FORMAT_PAL8:
       return plane_idx == 0 ? 1 : 4;
@@ -169,7 +212,7 @@ static auto getBytesPerPixel(OMPixelFormat fmt, uint8_t plane_idx) noexcept -> u
   }
 }
 
-static auto getNumPlanes(OMPixelFormat fmt) noexcept -> uint32_t {
+inline auto getNumPlanes(OMPixelFormat fmt) noexcept -> uint32_t {
   switch (fmt) {
     // Packed RGB / grayscale
     case OM_FORMAT_R8G8B8A8:
@@ -178,6 +221,12 @@ static auto getNumPlanes(OMPixelFormat fmt) noexcept -> uint32_t {
     case OM_FORMAT_RGBA64:
     case OM_FORMAT_GRAY8:
     case OM_FORMAT_GRAY16:
+    case OM_FORMAT_AYUV:
+    case OM_FORMAT_Y410:
+    case OM_FORMAT_Y416:
+    case OM_FORMAT_YUY2:
+    case OM_FORMAT_Y210:
+    case OM_FORMAT_Y216:
       return 1;
 
       // Palette (index + palette)
@@ -192,6 +241,7 @@ static auto getNumPlanes(OMPixelFormat fmt) noexcept -> uint32_t {
     case OM_FORMAT_P010:
     case OM_FORMAT_P012:
     case OM_FORMAT_P016:
+    case OM_FORMAT_P216:
       return 2;
 
       // Planar (Y, U, V separate)
@@ -219,7 +269,7 @@ static auto getNumPlanes(OMPixelFormat fmt) noexcept -> uint32_t {
   }
 }
 
-static auto getPlaneDimensions(OMPixelFormat format, uint32_t plane_idx, uint32_t width, uint32_t height) noexcept -> std::pair<uint32_t, uint32_t> {
+inline auto getPlaneDimensions(OMPixelFormat format, uint32_t plane_idx, uint32_t width, uint32_t height) noexcept -> std::pair<uint32_t, uint32_t> {
   if (plane_idx >= getNumPlanes(format))
     return {0, 0};
 
@@ -259,6 +309,7 @@ static auto getPlaneDimensions(OMPixelFormat format, uint32_t plane_idx, uint32_
 
       // 4:2:2 semi-planar
     case OM_FORMAT_NV16:
+    case OM_FORMAT_P216:
       if (plane_idx == 0)
         return {width, height};
       else
@@ -311,6 +362,8 @@ enum class HWDeviceType : uint8_t {
   AMF,
   CUDA,
   QSV,
+  VIDEOTOOLBOX,
+  DRM_PRIME, // Linux DMA-BUF planes (DrmPrimePicture)
 };
 
 struct OPENMEDIA_ABI HWDevice {
@@ -325,13 +378,16 @@ struct OPENMEDIA_ABI HostPicture {
 class OPENMEDIA_ABI HardwarePicture {
 protected:
   HWDeviceType type_ = HWDeviceType::NONE;
+  void* picture_ = nullptr;
 
 public:
-  explicit HardwarePicture(HWDeviceType type)
-      : type_(type) {}
+  explicit HardwarePicture(HWDeviceType type, void* picture = nullptr)
+      : type_(type), picture_(picture) {}
   virtual ~HardwarePicture() = default;
 
   auto getType() const noexcept -> HWDeviceType { return type_; }
+
+  auto getPicture() const noexcept -> void* { return picture_; }
 };
 
 using PictureBuffer = std::variant<HostPicture, std::shared_ptr<HardwarePicture>>;
@@ -360,7 +416,7 @@ struct OPENMEDIA_ABI Picture {
   OMTransferCharacteristic transfer_char;
   OMColorPrimaries color_primaries;
   OMColorRange color_range;
-  
+
   OMMasteringDisplayMetadata mastering_display;
   OMContentLightLevel content_light_level;
 
@@ -375,18 +431,15 @@ struct OPENMEDIA_ABI Picture {
   }
 
   void allocate() {
-    int num_planes = getNumPlanes(format);
-    size_t total_size = 0;
-    std::vector<size_t> plane_sizes(num_planes);
-    std::vector<uint32_t> plane_strides(num_planes);
+    const uint32_t num_planes = getNumPlanes(format);
+    const auto plane_layout = [this](uint32_t plane) -> std::pair<uint32_t, size_t> {
+      const auto dims = getPlaneDimensions(plane);
+      const uint32_t stride = getPlaneInfo(plane, dims.first).second;
+      return {stride, static_cast<size_t>(stride) * dims.second};
+    };
 
-    for (int i = 0; i < num_planes; ++i) {
-      auto dims = getPlaneDimensions(i);
-      auto info = getPlaneInfo(i, dims.first);
-      plane_strides[i] = info.second;
-      plane_sizes[i] = static_cast<size_t>(info.second) * dims.second;
-      total_size += plane_sizes[i];
-    }
+    size_t total_size = 0;
+    for (uint32_t i = 0; i < num_planes; ++i) total_size += plane_layout(i).second;
 
     HostPicture& host_picture = buffer.emplace<HostPicture>();
     host_picture.buffer = BufferPool::getInstance().get(total_size);
@@ -394,13 +447,15 @@ struct OPENMEDIA_ABI Picture {
     uint8_t* raw_ptr = host_picture.buffer->bytes().data();
     size_t offset = 0;
     planes.count = 0;
-    for (int i = 0; i < num_planes; ++i) {
-      planes.setData(i, raw_ptr + offset, plane_strides[i]);
-      offset += plane_sizes[i];
+    for (uint32_t i = 0; i < num_planes; ++i) {
+      const auto [stride, size] = plane_layout(i);
+      planes.setData(i, raw_ptr + offset, stride);
+      offset += size;
     }
   }
 
   void unref() noexcept {
+    buffer.emplace<HostPicture>();
     planes = PlaneSpan<4> {};
   }
 

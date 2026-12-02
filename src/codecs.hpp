@@ -13,6 +13,8 @@ extern const CodecDescriptor CODEC_PCM_F64LE;
 extern const CodecDescriptor CODEC_ALAC;
 extern const CodecDescriptor CODEC_FDK_AAC;
 extern const CodecDescriptor CODEC_MP3;
+extern const CodecDescriptor CODEC_AC3;
+extern const CodecDescriptor CODEC_EAC3;
 extern const CodecDescriptor CODEC_FLAC;
 extern const CodecDescriptor CODEC_VORBIS;
 extern const CodecDescriptor CODEC_OPUS;
@@ -29,7 +31,6 @@ extern const CodecDescriptor CODEC_DAV1D;
 extern const CodecDescriptor CODEC_VP8;
 extern const CodecDescriptor CODEC_VP9;
 extern const CodecDescriptor CODEC_OPENH264;
-extern const CodecDescriptor CODEC_VVDEC;
 extern const CodecDescriptor CODEC_XEVD;
 extern const CodecDescriptor CODEC_XEVE;
 
@@ -50,7 +51,11 @@ extern const CodecDescriptor CODEC_VIDEOTOOLBOX_PRORES;
 // Video - DirectX11
 extern const CodecDescriptor CODEC_DX11_H264;
 extern const CodecDescriptor CODEC_DX11_ENC_H264;
+extern const CodecDescriptor CODEC_DX11_ENC_H265;
+extern const CodecDescriptor CODEC_DX11_ENC_AV1;
 extern const CodecDescriptor CODEC_DX11_H265;
+extern const CodecDescriptor CODEC_DX11_AV1;
+extern const CodecDescriptor CODEC_DX11_VP9;
 
 // Video - DirectX12
 extern const CodecDescriptor CODEC_DX12_H264;
@@ -120,4 +125,4 @@ extern const CodecDescriptor CODEC_RAW_VIDEO;
 struct CodecRegistry;
 void registerFFmpegCodecs(CodecRegistry* registry) noexcept;
 
-}
+} // namespace openmedia
