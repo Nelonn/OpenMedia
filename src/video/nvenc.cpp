@@ -401,6 +401,14 @@ private:
     config_.version = NV_ENC_CONFIG_VER;
     applyFormat(options, config_);
     applyRateControl(options.rate_control, config_);
+    if (options.extra.getBool("low_latency", false)) {
+      // The low-latency tuning already chooses this, but a preset table is the
+      // driver's to change: no B-frames, no lookahead, nothing held back.
+      config_.frameIntervalP = 1;
+      config_.rcParams.enableLookahead = 0;
+      config_.rcParams.lookaheadDepth = 0;
+      config_.rcParams.zeroReorderDelay = 1;
+    }
     if (const auto* gop = options.extra.get("gop_size")) {
       if (const auto n = gop->getInt64(); n && *n > 0) config_.gopLength = static_cast<uint32_t>(*n);
     }
@@ -540,6 +548,18 @@ private:
           }
         },
         rc.params);
+    // The VBV, when the caller sizes it: a real-time sender keeps it near one
+    // frame so no frame can take much more than its share of the link. The
+    // initial delay is the buffer's fill at the start, full unless said.
+    const BitrateParams* bitrate = nullptr;
+    if (const auto* cbr = std::get_if<CbrParams>(&rc.params)) bitrate = &cbr->bitrate;
+    if (const auto* vbr = std::get_if<VbrParams>(&rc.params)) bitrate = &vbr->bitrate;
+    if (bitrate != nullptr && bitrate->vbv && bitrate->vbv->buffer_size > 0) {
+      const auto size = static_cast<uint32_t>(std::min<int64_t>(bitrate->vbv->buffer_size, UINT32_MAX));
+      p.vbvBufferSize = size;
+      p.vbvInitialDelay = static_cast<uint32_t>(
+          std::clamp<int64_t>(bitrate->vbv->buffer_initial_fullness.value_or(size), 0, size));
+    }
     if (rc.min_qp) {
       p.enableMinQP = 1;
       p.minQP = qpTriple(nativeQp(codec_id_, *rc.min_qp));

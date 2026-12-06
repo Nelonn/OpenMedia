@@ -302,6 +302,16 @@ class DX11Encoder final : public Encoder {
     }
   }
 
+  // The VBV size the caller asked for, in bits; Media Foundation has no
+  // initial fullness to go with it.
+  static auto vbv_buffer_bits(const RateControlParams& rc) -> std::optional<uint32_t> {
+    const BitrateParams* bitrate = nullptr;
+    if (const auto* cbr = std::get_if<CbrParams>(&rc.params)) bitrate = &cbr->bitrate;
+    if (const auto* vbr = std::get_if<VbrParams>(&rc.params)) bitrate = &vbr->bitrate;
+    if (bitrate == nullptr || !bitrate->vbv || bitrate->vbv->buffer_size <= 0) return std::nullopt;
+    return static_cast<uint32_t>(std::min<int64_t>(bitrate->vbv->buffer_size, UINT32_MAX));
+  }
+
   // Both QP properties are 64-bit, I, P and B in 16 bits each: as a 32-bit VARIANT
   // they are accepted and ignored. Set after the media types, which reset them.
   auto apply_qp(const RateControlParams& rc) -> HRESULT {
@@ -351,6 +361,13 @@ class DX11Encoder final : public Encoder {
     }
     if (const auto* crf = std::get_if<CrfParams>(&options.rate_control.params))
       set_u32(CODECAPI_AVEncCommonQuality, commonQuality(crf->quality));
+    if (const auto buffer = vbv_buffer_bits(options.rate_control)) set_u32(CODECAPI_AVEncCommonBufferSize, *buffer);
+
+    // MF_LOW_LATENCY leaves B-frames to the vendor's MFT, and not every one
+    // turns them off for it; a B-frame is a frame of delay, so say it outright.
+    // AV1 MFTs have no such property.
+    if (options.extra.getBool("low_latency", false) && (codec_id_ == OM_CODEC_H264 || codec_id_ == OM_CODEC_H265))
+      set_u32(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
 
     // Keyframe interval, expressed in frames.
     uint32_t gop = 0;
@@ -1016,6 +1033,18 @@ public:
           }
         },
         rc.params);
+    // The buffer follows the bitrate so it stays the same length in time. Not
+    // every MFT takes it while streaming; the bitrate still changed, so a
+    // refusal is neither an error nor worth a warning per update.
+    if (ok) {
+      if (const auto buffer = vbv_buffer_bits(rc)) {
+        VARIANT v = {};
+        v.vt = VT_UI4;
+        v.ulVal = *buffer;
+        const GUID prop = CODECAPI_AVEncCommonBufferSize;
+        codec_api_->SetValue(&prop, &v);
+      }
+    }
     return ok ? OM_SUCCESS : OM_COMMON_NOT_SUPPORTED;
   }
 

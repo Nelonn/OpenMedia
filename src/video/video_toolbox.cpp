@@ -1555,16 +1555,23 @@ public:
 
     int64_t target_bitrate = 0;
     int64_t max_bitrate = 0;
+    int64_t vbv_bits = 0;
 
     switch (rc.getMode()) {
-      case RateControlMode::CBR:
-        target_bitrate = std::get<CbrParams>(rc.params).bitrate.target_bitrate;
-        max_bitrate = std::get<CbrParams>(rc.params).bitrate.max_bitrate.value_or(target_bitrate);
+      case RateControlMode::CBR: {
+        const auto& bitrate = std::get<CbrParams>(rc.params).bitrate;
+        target_bitrate = bitrate.target_bitrate;
+        max_bitrate = bitrate.max_bitrate.value_or(target_bitrate);
+        if (bitrate.vbv) vbv_bits = bitrate.vbv->buffer_size;
         break;
-      case RateControlMode::VBR:
-        target_bitrate = std::get<VbrParams>(rc.params).bitrate.target_bitrate;
-        max_bitrate = std::get<VbrParams>(rc.params).bitrate.max_bitrate.value_or(target_bitrate * 2);
+      }
+      case RateControlMode::VBR: {
+        const auto& bitrate = std::get<VbrParams>(rc.params).bitrate;
+        target_bitrate = bitrate.target_bitrate;
+        max_bitrate = bitrate.max_bitrate.value_or(target_bitrate * 2);
+        if (bitrate.vbv) vbv_bits = bitrate.vbv->buffer_size;
         break;
+      }
       case RateControlMode::ABR:
         target_bitrate = std::get<AbrParams>(rc.params).target_bitrate;
         break;
@@ -1579,16 +1586,21 @@ public:
     }
 
     if (max_bitrate > 0) {
+      // Pairs of (bytes, seconds): the peak over a second, and, when the caller
+      // sized a VBV, the buffer over the time it takes to drain at the peak --
+      // VideoToolbox's way of saying how much one burst may hold.
       int64_t bytes_per_second = max_bitrate / 8;
-      CFNumberRef limit_bytes = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &bytes_per_second);
       double one = 1.0;
-      CFNumberRef limit_duration = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &one);
-      const void* values[] = {limit_bytes, limit_duration};
-      CFArrayRef limits = CFArrayCreate(kCFAllocatorDefault, values, 2, &kCFTypeArrayCallBacks);
-      VTSessionSetProperty(session_, kVTCompressionPropertyKey_DataRateLimits, limits);
-      CFRelease(limits);
-      CFRelease(limit_bytes);
-      CFRelease(limit_duration);
+      int64_t vbv_bytes = vbv_bits / 8;
+      double vbv_seconds = static_cast<double>(vbv_bits) / static_cast<double>(max_bitrate);
+      CFPtr<CFNumberRef> second_bytes(CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &bytes_per_second));
+      CFPtr<CFNumberRef> second(CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &one));
+      CFPtr<CFNumberRef> window_bytes(CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &vbv_bytes));
+      CFPtr<CFNumberRef> window(CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &vbv_seconds));
+      const void* values[] = {second_bytes.get(), second.get(), window_bytes.get(), window.get()};
+      const CFIndex count = vbv_bytes > 0 && vbv_seconds < 1.0 ? 4 : 2;
+      CFPtr<CFArrayRef> limits(CFArrayCreate(kCFAllocatorDefault, values, count, &kCFTypeArrayCallBacks));
+      if (limits) VTSessionSetProperty(session_, kVTCompressionPropertyKey_DataRateLimits, limits.get());
     }
 
     return OM_SUCCESS;
