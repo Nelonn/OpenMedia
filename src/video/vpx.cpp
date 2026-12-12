@@ -253,7 +253,9 @@ public:
     }
 
     if (codec_id_ == OM_CODEC_VP9) {
-      if (options.format.profile == OM_PROFILE_VP9_2) {
+      if (options.format.profile == OM_PROFILE_VP9_1) {
+        cfg.g_profile = 1;
+      } else if (options.format.profile == OM_PROFILE_VP9_2) {
         cfg.g_profile = 2;
         cfg.g_bit_depth = VPX_BITS_10;
         cfg.g_input_bit_depth = 10;

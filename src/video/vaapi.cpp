@@ -22,6 +22,9 @@ const CodecDescriptor CODEC_VAAPI_H265 = {
     .long_name = "VA-API H.265/HEVC Codec",
     .vendor = "VA-API",
     .flags = HARDWARE,
+    .caps = CodecCaps {.video = VideoCodecCaps {.pix_fmts = {OM_FORMAT_NV12, OM_FORMAT_P010, OM_FORMAT_YUV420P,
+                                                             OM_FORMAT_YUVJ420P, OM_FORMAT_YUV420P10, OM_FORMAT_AYUV,
+                                                             OM_FORMAT_Y410, OM_FORMAT_YUV444P, OM_FORMAT_YUV444P10}}},
     .decoder_factory = [] { return createVAAPIDecoder(); },
     .encoder_factory = [] { return createVAAPIEncoder(); },
 };

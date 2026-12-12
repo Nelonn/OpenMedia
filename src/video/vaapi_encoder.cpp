@@ -403,6 +403,7 @@ struct H264Headers {
 
 struct H265Headers {
   uint8_t profile_idc = 1;
+  uint32_t chroma_format_idc = 1; // 1 = 4:2:0, 3 = 4:4:4 (a Range Extensions profile)
   uint8_t level_idc = 120;
   uint32_t width = 0; // pic_width_in_luma_samples
   uint32_t height = 0;
@@ -441,12 +442,27 @@ struct H265Headers {
       const bool compatible = j == profile_idc || (profile_idc == 1 && j == 2);
       w.bit(compatible);
     }
-    w.bit(true);               // general_progressive_source_flag
-    w.bit(false);              // general_interlaced_source_flag
-    w.bit(true);               // general_non_packed_constraint_flag
-    w.bit(true);               // general_frame_only_constraint_flag
-    w.bits(0, 32).bits(0, 11); // general_reserved_zero_43bits
-    w.bit(false);              // general_inbld_flag
+    w.bit(true);  // general_progressive_source_flag
+    w.bit(false); // general_interlaced_source_flag
+    w.bit(true);  // general_non_packed_constraint_flag
+    w.bit(true);  // general_frame_only_constraint_flag
+    if (profile_idc == 4) {
+      // Range Extensions: the constraint flags pick the profile out of the family (A.3.5,
+      // table A.2). Main 4:4:4 and Main 4:4:4 10 differ only in the 8-bit bound.
+      w.bit(true);            // general_max_12bit_constraint_flag
+      w.bit(true);            // general_max_10bit_constraint_flag
+      w.bit(bit_depth <= 8);  // general_max_8bit_constraint_flag
+      w.bit(chroma_format_idc <= 2); // general_max_422chroma_constraint_flag
+      w.bit(chroma_format_idc <= 1); // general_max_420chroma_constraint_flag
+      w.bit(false);           // general_max_monochrome_constraint_flag
+      w.bit(false);           // general_intra_constraint_flag
+      w.bit(false);           // general_one_picture_only_constraint_flag
+      w.bit(true);            // general_lower_bit_rate_constraint_flag
+      w.bits(0, 32).bits(0, 2); // general_reserved_zero_34bits
+    } else {
+      w.bits(0, 32).bits(0, 11); // general_reserved_zero_43bits
+    }
+    w.bit(false); // general_inbld_flag
     w.bits(level_idc, 8);
   }
 
@@ -488,7 +504,8 @@ struct H265Headers {
     w.bit(true);  // sps_temporal_id_nesting_flag
     profileTierLevel(w);
     w.ue(0); // sps_seq_parameter_set_id
-    w.ue(1); // chroma_format_idc
+    w.ue(chroma_format_idc);
+    if (chroma_format_idc == 3) w.bit(false); // separate_colour_plane_flag
     w.ue(width).ue(height);
     const bool crop = crop_right || crop_bottom;
     w.bit(crop);
@@ -973,6 +990,7 @@ public:
   auto configure(const EncoderOptions& options) -> OMError override {
     release();
     codec_id_ = options.format.codec_id;
+    chroma444_ = false;
     if (codec_id_ != OM_CODEC_H264 && codec_id_ != OM_CODEC_H265 && codec_id_ != OM_CODEC_VP9 &&
         codec_id_ != OM_CODEC_AV1) {
       return OM_CODEC_NOT_SUPPORTED;
@@ -991,8 +1009,21 @@ public:
       case OM_FORMAT_P010:
       case OM_FORMAT_YUV420P10: bit_depth_ = 10; break;
       case OM_FORMAT_UNKNOWN: bit_depth_ = 8; break;
+      case OM_FORMAT_AYUV:
+      case OM_FORMAT_YUV444P:
+        bit_depth_ = 8;
+        chroma444_ = true;
+        break;
+      case OM_FORMAT_Y410:
+      case OM_FORMAT_YUV444P10:
+        bit_depth_ = 10;
+        chroma444_ = true;
+        break;
       default:
-        return fail(OM_CODEC_NOT_SUPPORTED, "input pixel format is not 4:2:0 8/10-bit");
+        return fail(OM_CODEC_NOT_SUPPORTED, "input pixel format is not 4:2:0 or 4:4:4 at 8/10-bit");
+    }
+    if (chroma444_ && codec_id_ != OM_CODEC_H265) {
+      return fail(OM_CODEC_NOT_SUPPORTED, "4:4:4 input is only encoded as H.265");
     }
     input_format_ = options.video_format;
 
@@ -1058,8 +1089,8 @@ public:
     setupHeaders(options.format.level);
 
     log(OM_CATEGORY_HARDWARE, OM_LEVEL_INFO,
-        "[VAAPI] encoding {} {}x{} {}-bit, {}, {} rate control, quality level {} of {}, key frame every {} frames, packed headers 0x{:x}{}{}",
-        codecName(), width_, height_, bit_depth_, entrypoint_ == VAEntrypointEncSliceLP ? "low power" : "full",
+        "[VAAPI] encoding {} {}x{} {}-bit {}, {}, {} rate control, quality level {} of {}, key frame every {} frames, packed headers 0x{:x}{}{}",
+        codecName(), width_, height_, bit_depth_, chroma444_ ? "4:4:4" : "4:2:0", entrypoint_ == VAEntrypointEncSliceLP ? "low power" : "full",
         rcName(rc_.va_mode), quality_level_, quality_range_, gop_, packed_headers_, low_latency_ ? ", low latency" : "",
         max_frame_bytes_ == 0           ? std::string()
         : max_frame_size_supported_ ? std::format(", frames capped at {} KB", max_frame_bytes_ / 1024)
@@ -1183,7 +1214,11 @@ private:
         candidates = {VAProfileH264High, VAProfileH264Main, VAProfileH264ConstrainedBaseline};
       }
     } else if (codec_id_ == OM_CODEC_H265) {
-      candidates = {bit_depth_ > 8 ? VAProfileHEVCMain10 : VAProfileHEVCMain};
+      if (chroma444_) {
+        candidates = {bit_depth_ > 8 ? VAProfileHEVCMain444_10 : VAProfileHEVCMain444};
+      } else {
+        candidates = {bit_depth_ > 8 ? VAProfileHEVCMain10 : VAProfileHEVCMain};
+      }
     } else if (codec_id_ == OM_CODEC_VP9) {
       candidates = {bit_depth_ > 8 ? VAProfileVP9Profile2 : VAProfileVP9Profile0};
     } else {
@@ -1201,7 +1236,8 @@ private:
         }
       }
     }
-    log(OM_CATEGORY_HARDWARE, OM_LEVEL_INFO, "[VAAPI] the driver cannot encode {} at {}-bit", codecName(), bit_depth_);
+    log(OM_CATEGORY_HARDWARE, OM_LEVEL_INFO, "[VAAPI] the driver cannot encode {} at {}-bit {}", codecName(), bit_depth_,
+        chroma444_ ? "4:4:4" : "4:2:0");
     return OM_CODEC_NOT_SUPPORTED;
   }
 
@@ -1396,13 +1432,19 @@ private:
     return bs.bits.log2_min_luma_coding_block_size_minus3 + 3;
   }
 
+  auto rtFormat() const -> uint32_t {
+    if (chroma444_) return bit_depth_ > 8 ? VA_RT_FORMAT_YUV444_10 : VA_RT_FORMAT_YUV444;
+    return bit_depth_ > 8 ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
+  }
+
   auto createSession() -> OMError {
     auto& libva = LibVA::getInstance();
-    const uint32_t rt_format = bit_depth_ > 8 ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
+    const uint32_t rt_format = rtFormat();
 
     const uint32_t rt_supported = attribute(VAConfigAttribRTFormat);
     if (rt_supported != VA_ATTRIB_NOT_SUPPORTED && (rt_supported & rt_format) == 0) {
-      return fail(OM_CODEC_NOT_SUPPORTED, "the driver does not encode from {}-bit 4:2:0", bit_depth_);
+      return fail(OM_CODEC_NOT_SUPPORTED, "the driver does not encode from {}-bit {}", bit_depth_,
+                  chroma444_ ? "4:4:4" : "4:2:0");
     }
 
     VAConfigAttrib attribs[3] = {};
@@ -1442,7 +1484,7 @@ private:
 
     // Room for an intra frame at a quality nobody asks of a hardware encoder.
     coded_buffer_size_ = std::max<size_t>(1u << 20, static_cast<size_t>(surface_width_) * surface_height_ *
-                                                        (bit_depth_ > 8 ? 3 : 2));
+                                                        (chroma444_ ? 4 : bit_depth_ > 8 ? 3 : 2));
     for (auto& buffer : coded_buffers_) {
       status = libva.vaCreateBuffer(display_, context_, VAEncCodedBufferType,
                                     static_cast<unsigned int>(coded_buffer_size_), 1, nullptr, &buffer);
@@ -1541,11 +1583,14 @@ private:
       h.timing = timing_;
     } else if (codec_id_ == OM_CODEC_H265) {
       auto& h = h265_;
-      h.profile_idc = bit_depth_ > 8 ? 2 : 1;
+      h.profile_idc = chroma444_ ? 4 : bit_depth_ > 8 ? 2 : 1;
+      h.chroma_format_idc = chroma444_ ? 3 : 1;
       h.width = surface_width_;
       h.height = surface_height_;
-      h.crop_right = (surface_width_ - width_) / 2;
-      h.crop_bottom = (surface_height_ - height_) / 2;
+      // The conformance window counts chroma samples, which 4:4:4 has one of per pixel.
+      const uint32_t sub = chroma444_ ? 1 : 2;
+      h.crop_right = (surface_width_ - width_) / sub;
+      h.crop_bottom = (surface_height_ - height_) / sub;
       h.bit_depth = bit_depth_;
       h.max_dec_pic_buffering_minus1 = gop_ == 1 ? 0 : 1;
       h.level_idc = level > 0 ? static_cast<uint8_t>(level) : guessH265Level(shape);
@@ -1648,8 +1693,15 @@ private:
     auto& libva = LibVA::getInstance();
     const uint32_t nv12 = drmFourcc('N', 'V', '1', '2');
     const uint32_t p010 = drmFourcc('P', '0', '1', '0');
-    if ((pic.fourcc != nv12 && pic.fourcc != p010) || (pic.fourcc == p010) != (bit_depth_ > 8)) {
-      fail(OM_CODEC_INVALID_PARAMS, "a DMA-BUF picture must be {} for this encoder", bit_depth_ > 8 ? "P010" : "NV12");
+    const uint32_t ayuv = drmFourcc('A', 'Y', 'U', 'V');
+    const uint32_t xyuv = drmFourcc('X', 'Y', 'U', 'V');
+    const uint32_t y410 = drmFourcc('Y', '4', '1', '0');
+    const bool high = bit_depth_ > 8;
+    const bool accepted = chroma444_ ? (high ? pic.fourcc == y410 : (pic.fourcc == ayuv || pic.fourcc == xyuv))
+                                     : pic.fourcc == (high ? p010 : nv12);
+    if (!accepted) {
+      fail(OM_CODEC_INVALID_PARAMS, "a DMA-BUF picture must be {} for this encoder",
+           chroma444_ ? (high ? "Y410" : "AYUV") : (high ? "P010" : "NV12"));
       return VA_INVALID_SURFACE;
     }
     if (pic.width != width_ || pic.height != height_) {
@@ -1685,10 +1737,9 @@ private:
     }
 
     // NV12 is a luma layer and an interleaved chroma layer, P010 the same in 16 bits, however
-    // many objects the planes are spread over.
-    const bool high = pic.fourcc == p010;
+    // many objects the planes are spread over. AYUV and Y410 are one packed layer.
     VADRMPRIMESurfaceDescriptor descriptor = {};
-    descriptor.fourcc = high ? VA_FOURCC_P010 : VA_FOURCC_NV12;
+    descriptor.fourcc = vaapi::fourccForRtFormat(rtFormat());
     // The whole padded buffer when it covers our surfaces, so the hardware reads the producer's
     // padding rather than past the end of the buffer.
     const uint32_t buffer_width = std::max(pic.buffer_width, pic.width);
@@ -1716,9 +1767,19 @@ private:
       fail(OM_CODEC_INVALID_PARAMS, "Mesa encodes only DMA-BUFs with both planes in one buffer");
       return VA_INVALID_SURFACE;
     }
+    if (chroma444_) {
+      descriptor.num_layers = 1;
+      descriptor.layers[0].drm_format = pic.fourcc;
+      descriptor.layers[0].num_planes = 1;
+      descriptor.layers[0].object_index[0] = 0;
+      descriptor.layers[0].offset[0] = pic.planes[0].offset;
+      descriptor.layers[0].pitch[0] = pic.planes[0].pitch;
+    }
     const uint32_t layer_formats[2] = {high ? drmFourcc('R', '1', '6', ' ') : drmFourcc('R', '8', ' ', ' '),
                                        high ? drmFourcc('G', 'R', '3', '2') : drmFourcc('G', 'R', '8', '8')};
-    if (pic.plane_count == 1) {
+    if (chroma444_) {
+      // Laid out above.
+    } else if (pic.plane_count == 1) {
       // Both planes in one: chroma after the luma rows, at the same pitch.
       descriptor.num_layers = 2;
       for (uint32_t l = 0; l < 2; ++l) {
@@ -1749,8 +1810,7 @@ private:
     attribs[1].value.type = VAGenericValueTypePointer;
     attribs[1].value.value.p = &descriptor;
     VASurfaceID surface = VA_INVALID_SURFACE;
-    const VAStatus status = libva.vaCreateSurfaces(display_, high ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420,
-                                                   descriptor.width, descriptor.height, &surface, 1, attribs, 2);
+    const VAStatus status = libva.vaCreateSurfaces(display_, rtFormat(), descriptor.width, descriptor.height, &surface, 1, attribs, 2);
     if (status != VA_STATUS_SUCCESS) {
       fail(OM_CODEC_ENCODE_FAILED, "could not import a {}x{} DMA-BUF with modifier 0x{:x}: {}", descriptor.width,
            descriptor.height, pic.modifier, vaapi::describe(status));
@@ -1795,8 +1855,12 @@ private:
     const bool nv12_input = pic.format == OM_FORMAT_NV12 || pic.format == OM_FORMAT_P010;
     const bool planar_input = pic.format == OM_FORMAT_YUV420P || pic.format == OM_FORMAT_YUVJ420P ||
                               pic.format == OM_FORMAT_YUV420P10;
-    const bool high = pic.format == OM_FORMAT_P010 || pic.format == OM_FORMAT_YUV420P10;
-    if ((!nv12_input && !planar_input) || high != (bit_depth_ > 8)) {
+    const bool packed444 = pic.format == OM_FORMAT_AYUV || pic.format == OM_FORMAT_Y410;
+    const bool planar444 = pic.format == OM_FORMAT_YUV444P || pic.format == OM_FORMAT_YUV444P10;
+    const bool high = pic.format == OM_FORMAT_P010 || pic.format == OM_FORMAT_YUV420P10 ||
+                      pic.format == OM_FORMAT_Y410 || pic.format == OM_FORMAT_YUV444P10;
+    if ((!nv12_input && !planar_input && !packed444 && !planar444) || high != (bit_depth_ > 8) ||
+        (packed444 || planar444) != chroma444_) {
       fail(OM_CODEC_INVALID_PARAMS, "picture format does not match the encoder's input format");
       return false;
     }
@@ -1814,9 +1878,10 @@ private:
     const uint32_t ch = (h + 1) / 2;
 
     // Unallocated planes or short rows would be read out of bounds below.
-    const size_t chroma_row = (nv12_input ? 2 : 1) * cw * bpp;
-    const size_t needed[3] = {w * bpp, chroma_row, chroma_row};
-    for (uint32_t plane = 0; plane < (nv12_input ? 2u : 3u); ++plane) {
+    const size_t chroma_row = planar444 ? w * bpp : (nv12_input ? 2 : 1) * cw * bpp;
+    const size_t needed[3] = {packed444 ? w * 4u : w * bpp, chroma_row, chroma_row};
+    const uint32_t planes = packed444 ? 1u : nv12_input ? 2u : 3u;
+    for (uint32_t plane = 0; plane < planes; ++plane) {
       if (!pic.planes.getData(plane) || pic.planes.getLinesize(plane) < needed[plane]) {
         fail(OM_CODEC_INVALID_PARAMS, "picture plane {} is missing or its stride is shorter than {} bytes", plane,
              needed[plane]);
@@ -1847,7 +1912,7 @@ private:
         VAImageFormat format = {};
         format.fourcc = input_->fourcc();
         format.byte_order = VA_LSB_FIRST;
-        format.bits_per_pixel = high ? 24 : 12;
+        format.bits_per_pixel = chroma444_ ? 32 : high ? 24 : 12;
         if (libva.vaCreateImage(display_, &format, static_cast<int>(surface_width_), static_cast<int>(surface_height_),
                                 &upload_image_) != VA_STATUS_SUCCESS) {
           upload_image_.image_id = VA_INVALID_ID;
@@ -1877,6 +1942,11 @@ private:
       return false;
     }
     auto* base = static_cast<uint8_t*>(mapped);
+
+    if (chroma444_) {
+      writePacked444(pic, base + image.offsets[0], image.pitches[0]);
+      return finishUpload(image, derived, surface);
+    }
 
     uint8_t* dst_y = base + image.offsets[0];
     uint8_t* dst_uv = base + image.offsets[1];
@@ -1935,27 +2005,81 @@ private:
       }
     }
 
-    // H.264 and HEVC code the padding too: it costs bitrate and reaches the visible edge through
-    // intra prediction and deblocking. Repeating the last sample leaves the least to code.
-    const auto padPlane = [](uint8_t* plane, size_t pitch, size_t unit, uint32_t units, uint32_t padded_units,
-                             uint32_t rows, uint32_t padded_rows) {
-      if (units == 0 || rows == 0) return;
-      if (units < padded_units) {
-        for (uint32_t row = 0; row < rows; ++row) {
-          uint8_t* line = plane + static_cast<size_t>(row) * pitch;
-          const uint8_t* last = line + (units - 1) * unit;
-          for (uint32_t u = units; u < padded_units; ++u) std::memcpy(line + u * unit, last, unit);
-        }
-      }
-      const uint8_t* last_row = plane + static_cast<size_t>(rows - 1) * pitch;
-      const size_t row_bytes = padded_units * unit;
-      for (uint32_t row = rows; row < padded_rows; ++row) {
-        std::memcpy(plane + static_cast<size_t>(row) * pitch, last_row, row_bytes);
-      }
-    };
     padPlane(dst_y, image.pitches[0], bpp, w, surface_width_, h, surface_height_);
     padPlane(dst_uv, image.pitches[1], 2 * bpp, cw, (surface_width_ + 1) / 2, ch, (surface_height_ + 1) / 2);
+    return finishUpload(image, derived, surface);
+  }
 
+  // H.264 and HEVC code the padding too: it costs bitrate and reaches the visible edge through
+  // intra prediction and deblocking. Repeating the last sample leaves the least to code.
+  static void padPlane(uint8_t* plane, size_t pitch, size_t unit, uint32_t units, uint32_t padded_units,
+                       uint32_t rows, uint32_t padded_rows) {
+    if (units == 0 || rows == 0) return;
+    if (units < padded_units) {
+      for (uint32_t row = 0; row < rows; ++row) {
+        uint8_t* line = plane + static_cast<size_t>(row) * pitch;
+        const uint8_t* last = line + (units - 1) * unit;
+        for (uint32_t u = units; u < padded_units; ++u) std::memcpy(line + u * unit, last, unit);
+      }
+    }
+    const uint8_t* last_row = plane + static_cast<size_t>(rows - 1) * pitch;
+    const size_t row_bytes = padded_units * unit;
+    for (uint32_t row = rows; row < padded_rows; ++row) {
+      std::memcpy(plane + static_cast<size_t>(row) * pitch, last_row, row_bytes);
+    }
+  }
+
+  // A 4:4:4 picture into the AYUV or Y410 surface: packed as it is, planar interleaved. AYUV
+  // is bytes V, U, Y, A; Y410 a little-endian word with U in bits 0-9, Y 10-19, V 20-29.
+  void writePacked444(const Picture& pic, uint8_t* dst, size_t pitch) const {
+    const uint32_t w = width_;
+    const uint32_t h = height_;
+    if (pic.format == OM_FORMAT_AYUV || pic.format == OM_FORMAT_Y410) {
+      const uint8_t* src = pic.planes.getData(0);
+      const size_t stride = pic.planes.getLinesize(0);
+      for (uint32_t row = 0; row < h; ++row) {
+        std::memcpy(dst + static_cast<size_t>(row) * pitch, src + row * stride, static_cast<size_t>(w) * 4);
+      }
+    } else {
+      const uint8_t* src_y = pic.planes.getData(0);
+      const uint8_t* src_u = pic.planes.getData(1);
+      const uint8_t* src_v = pic.planes.getData(2);
+      const size_t sy = pic.planes.getLinesize(0);
+      const size_t su = pic.planes.getLinesize(1);
+      const size_t sv = pic.planes.getLinesize(2);
+      const bool deep = pic.format == OM_FORMAT_YUV444P10;
+      for (uint32_t row = 0; row < h; ++row) {
+        uint8_t* d = dst + static_cast<size_t>(row) * pitch;
+        const uint8_t* y = src_y + row * sy;
+        const uint8_t* u = src_u + row * su;
+        const uint8_t* v = src_v + row * sv;
+        if (!deep) {
+          for (uint32_t x = 0; x < w; ++x) {
+            d[4 * x] = v[x];
+            d[4 * x + 1] = u[x];
+            d[4 * x + 2] = y[x];
+            d[4 * x + 3] = 0xff;
+          }
+        } else {
+          for (uint32_t x = 0; x < w; ++x) {
+            uint16_t sy16;
+            uint16_t su16;
+            uint16_t sv16;
+            std::memcpy(&sy16, y + 2 * x, 2);
+            std::memcpy(&su16, u + 2 * x, 2);
+            std::memcpy(&sv16, v + 2 * x, 2);
+            const uint32_t word = (static_cast<uint32_t>(su16) & 0x3ff) | ((static_cast<uint32_t>(sy16) & 0x3ff) << 10) |
+                                  ((static_cast<uint32_t>(sv16) & 0x3ff) << 20) | (3u << 30);
+            std::memcpy(d + 4 * x, &word, 4);
+          }
+        }
+      }
+    }
+    padPlane(dst, pitch, 4, w, surface_width_, h, surface_height_);
+  }
+
+  auto finishUpload(const VAImage& image, bool derived, VASurfaceID surface) -> bool {
+    auto& libva = LibVA::getInstance();
     libva.vaUnmapBuffer(display_, image.buf);
     if (derived) {
       libva.vaDestroyImage(display_, image.image_id);
@@ -2291,7 +2415,7 @@ private:
       seq.pic_width_in_luma_samples = static_cast<uint16_t>(h.width);
       seq.pic_height_in_luma_samples = static_cast<uint16_t>(h.height);
       auto& sf = seq.seq_fields.bits;
-      sf.chroma_format_idc = 1;
+      sf.chroma_format_idc = h.chroma_format_idc;
       sf.bit_depth_luma_minus8 = bit_depth_ - 8;
       sf.bit_depth_chroma_minus8 = bit_depth_ - 8;
       sf.amp_enabled_flag = h.amp;
@@ -2647,6 +2771,7 @@ private:
   uint32_t surface_width_ = 0;
   uint32_t surface_height_ = 0;
   uint32_t bit_depth_ = 8;
+  bool chroma444_ = false; // AYUV, Y410 or planar 4:4:4 in, an H.265 Range Extensions stream out
   VideoFormat input_format_ = {};
   ColourInfo colour_;
   Timing timing_;

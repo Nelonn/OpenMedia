@@ -58,7 +58,13 @@ inline auto supportsEntrypoint(VADisplay display, VAProfile profile, VAEntrypoin
 }
 
 inline auto fourccForRtFormat(uint32_t rt_format) -> uint32_t {
-  return rt_format == VA_RT_FORMAT_YUV420_10 ? VA_FOURCC_P010 : VA_FOURCC_NV12;
+  switch (rt_format) {
+    case VA_RT_FORMAT_YUV420_10: return VA_FOURCC_P010;
+    // Packed 4:4:4, the one layout every 4:4:4 encoder takes (iHD's HEVC Range Extensions).
+    case VA_RT_FORMAT_YUV444: return VA_FOURCC_AYUV;
+    case VA_RT_FORMAT_YUV444_10: return VA_FOURCC_Y410;
+    default: return VA_FOURCC_NV12;
+  }
 }
 
 inline auto pixelFormatForFourcc(uint32_t fourcc) -> OMPixelFormat {
