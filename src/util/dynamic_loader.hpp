@@ -44,6 +44,15 @@ public:
     return *this;
   }
 
+#if defined(_WIN32)
+  void openAbsolute(const std::wstring& path) {
+    if (!library_) {
+      library_ = ::LoadLibraryExW(path.c_str(), nullptr,
+                                  LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    }
+  }
+#endif
+
   void open(const std::string& library_name) {
     if (library_name.empty()) return;
     if (library_) return;

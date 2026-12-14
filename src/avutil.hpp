@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <openmedia/audio.hpp>
 #include <openmedia/video.hpp>
@@ -62,7 +63,7 @@ private:
   LibAVUtil& operator=(const LibAVUtil&) = delete;
 
   DynamicLoader library_;
-  bool loaded_ = false;
+  std::atomic<bool> loaded_{false};
   std::mutex load_mutex_;
 };
 
@@ -109,7 +110,9 @@ inline auto avCodecIdToOmCodecId(AVCodecID id) -> OMCodecId {
     case AV_CODEC_ID_H264: return OM_CODEC_H264;
     case AV_CODEC_ID_HEVC: return OM_CODEC_H265;
     case AV_CODEC_ID_VVC: return OM_CODEC_H266;
+#ifdef OPENMEDIA_FFMPEG_HAS_EVC
     case AV_CODEC_ID_EVC: return OM_CODEC_EVC;
+#endif
     case AV_CODEC_ID_VP8: return OM_CODEC_VP8;
     case AV_CODEC_ID_VP9: return OM_CODEC_VP9;
     case AV_CODEC_ID_AV1: return OM_CODEC_AV1;
@@ -126,7 +129,9 @@ inline auto avCodecIdToOmCodecId(AVCodecID id) -> OMCodecId {
     case AV_CODEC_ID_DTS: return OM_CODEC_DTS;
     case AV_CODEC_ID_AC3: return OM_CODEC_AC3;
     case AV_CODEC_ID_EAC3: return OM_CODEC_EAC3;
+#ifdef OPENMEDIA_FFMPEG_HAS_AC4
     case AV_CODEC_ID_AC4: return OM_CODEC_AC4;
+#endif
     case AV_CODEC_ID_MJPEG: return OM_CODEC_JPEG;
     case AV_CODEC_ID_PNG: return OM_CODEC_PNG;
     case AV_CODEC_ID_WEBP: return OM_CODEC_WEBP;

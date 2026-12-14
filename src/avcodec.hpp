@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <openmedia/codec_api.hpp>
 #include <util/dynamic_loader.hpp>
@@ -54,7 +55,7 @@ private:
   LibAVCodec& operator=(const LibAVCodec&) = delete;
 
   DynamicLoader library_;
-  bool loaded_ = false;
+  std::atomic<bool> loaded_{false};
   std::mutex load_mutex_;
 };
 

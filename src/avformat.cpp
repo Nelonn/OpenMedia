@@ -1,4 +1,5 @@
 #include "avformat.hpp"
+#include "ffmpeg_loader.hpp"
 
 #include <atomic>
 #include <cstring>
@@ -34,42 +35,24 @@ auto LibAVFormat::load() -> bool {
     }
   }
 
-#if defined(_WIN32)
-  const char* library_name = "avformat-62.dll";
-#elif defined(OPENMEDIA_FFMPEG_AVFORMAT_LIBRARY)
-  const char* library_name = OPENMEDIA_FFMPEG_AVFORMAT_LIBRARY;
-#elif defined(__APPLE__)
-  const char* library_name = "libavformat-62.dylib";
-#else
-  const char* library_name = "libavformat-62.so";
-#endif
-
-  library_.open(library_name);
-  if (!library_.success()) {
-    return false;
-  }
-
-  avformat_alloc_context = library_.getProcAddress<PFN<AVFormatContext*()>>("avformat_alloc_context");
-  avformat_open_input = library_.getProcAddress<PFN<int(AVFormatContext**, const char*, const AVInputFormat*, AVDictionary**)>>("avformat_open_input");
-  avformat_find_stream_info = library_.getProcAddress<PFN<int(AVFormatContext*, AVDictionary**)>>("avformat_find_stream_info");
-  avformat_close_input = library_.getProcAddress<PFN<void(AVFormatContext**)>>("avformat_close_input");
-  av_read_frame = library_.getProcAddress<PFN<int(AVFormatContext*, AVPacket*)>>("av_read_frame");
-  av_seek_frame = library_.getProcAddress<PFN<int(AVFormatContext*, int, int64_t, int)>>("av_seek_frame");
-  avformat_seek_file = library_.getProcAddress<PFN<int(AVFormatContext*, int, int64_t, int64_t, int64_t, int)>>("avformat_seek_file");
-  avio_alloc_context = library_.getProcAddress<PFN<AVIOContext*(uint8_t*, int, int, void*, int (*)(void*, uint8_t*, int), int (*)(void*, const uint8_t*, int), int64_t (*)(void*, int64_t, int))>>("avio_alloc_context");
-  avio_context_free = library_.getProcAddress<PFN<void(AVIOContext**)>>("avio_context_free");
-  avformat_alloc_output_context2 = library_.getProcAddress<PFN<int(AVFormatContext**, const AVOutputFormat*, const char*, const char*)>>("avformat_alloc_output_context2");
-  avformat_write_header = library_.getProcAddress<PFN<int(AVFormatContext*, AVDictionary**)>>("avformat_write_header");
-  av_write_frame = library_.getProcAddress<PFN<int(AVFormatContext*, AVPacket*)>>("av_write_frame");
-  av_interleaved_write_frame = library_.getProcAddress<PFN<int(AVFormatContext*, AVPacket*)>>("av_interleaved_write_frame");
-  av_write_trailer = library_.getProcAddress<PFN<int(AVFormatContext*)>>("av_write_trailer");
-  avformat_new_stream = library_.getProcAddress<PFN<AVStream*(AVFormatContext*, const AVCodec*)>>("avformat_new_stream");
-  avformat_free_context = library_.getProcAddress<PFN<void(AVFormatContext*)>>("avformat_free_context");
-
-  // Verify required functions
-  if (!avformat_alloc_context || !avformat_open_input || !avformat_find_stream_info ||
-      !avformat_close_input || !av_read_frame || !av_seek_frame ||
-      !avio_alloc_context || !avio_context_free) {
+  if (!loadFFmpegLibrary(library_, "avformat", LIBAVFORMAT_VERSION_MAJOR, [&](auto resolve) {
+        return resolve(avformat_alloc_context, "avformat_alloc_context") &&
+               resolve(avformat_open_input, "avformat_open_input") &&
+               resolve(avformat_find_stream_info, "avformat_find_stream_info") &&
+               resolve(avformat_close_input, "avformat_close_input") &&
+               resolve(av_read_frame, "av_read_frame") &&
+               resolve(av_seek_frame, "av_seek_frame") &&
+               resolve(avformat_seek_file, "avformat_seek_file") &&
+               resolve(avio_alloc_context, "avio_alloc_context") &&
+               resolve(avio_context_free, "avio_context_free") &&
+               resolve(avformat_alloc_output_context2, "avformat_alloc_output_context2") &&
+               resolve(avformat_write_header, "avformat_write_header") &&
+               resolve(av_write_frame, "av_write_frame") &&
+               resolve(av_interleaved_write_frame, "av_interleaved_write_frame") &&
+               resolve(av_write_trailer, "av_write_trailer") &&
+               resolve(avformat_new_stream, "avformat_new_stream") &&
+               resolve(avformat_free_context, "avformat_free_context");
+      })) {
     return false;
   }
 
@@ -430,7 +413,9 @@ static auto omCodecIdToAvCodecId(OMCodecId codec_id) -> AVCodecID {
     case OM_CODEC_PCM_S32LE: return AV_CODEC_ID_PCM_S32LE;
     case OM_CODEC_AC3: return AV_CODEC_ID_AC3;
     case OM_CODEC_EAC3: return AV_CODEC_ID_EAC3;
+#ifdef OPENMEDIA_FFMPEG_HAS_AC4
     case OM_CODEC_AC4: return AV_CODEC_ID_AC4;
+#endif
     default: return AV_CODEC_ID_NONE;
   }
 }

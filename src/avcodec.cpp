@@ -1,4 +1,5 @@
 #include "avcodec.hpp"
+#include "ffmpeg_loader.hpp"
 #include <algorithm>
 #include <cstring>
 #include <string_view>
@@ -28,52 +29,35 @@ auto LibAVCodec::load() -> bool {
     }
   }
 
-#if defined(_WIN32)
-  const char* library_name = "avcodec-62.dll";
-#elif defined(OPENMEDIA_FFMPEG_AVCODEC_LIBRARY)
-  const char* library_name = OPENMEDIA_FFMPEG_AVCODEC_LIBRARY;
-#elif defined(__APPLE__)
-  const char* library_name = "libavcodec-62.dylib";
-#else
-  const char* library_name = "libavcodec-62.so";
-#endif
-
-  library_.open(library_name);
-  if (!library_.success()) {
-    return false;
-  }
-
-  avcodec_find_decoder = library_.getProcAddress<PFN<const AVCodec*(AVCodecID)>>("avcodec_find_decoder");
-  avcodec_find_encoder = library_.getProcAddress<PFN<const AVCodec*(AVCodecID)>>("avcodec_find_encoder");
-  avcodec_alloc_context3 = library_.getProcAddress<PFN<AVCodecContext*(const AVCodec*)>>("avcodec_alloc_context3");
-  avcodec_open2 = library_.getProcAddress<PFN<int(AVCodecContext*, const AVCodec*, AVDictionary**)>>("avcodec_open2");
-  avcodec_free_context = library_.getProcAddress<PFN<void(AVCodecContext**)>>("avcodec_free_context");
-  avcodec_send_packet = library_.getProcAddress<PFN<int(AVCodecContext*, const AVPacket*)>>("avcodec_send_packet");
-  avcodec_receive_frame = library_.getProcAddress<PFN<int(AVCodecContext*, AVFrame*)>>("avcodec_receive_frame");
-  avcodec_send_frame = library_.getProcAddress<PFN<int(AVCodecContext*, const AVFrame*)>>("avcodec_send_frame");
-  avcodec_receive_packet = library_.getProcAddress<PFN<int(AVCodecContext*, AVPacket*)>>("avcodec_receive_packet");
-  avcodec_flush_buffers = library_.getProcAddress<PFN<void(AVCodecContext*)>>("avcodec_flush_buffers");
-  avcodec_get_type = library_.getProcAddress<PFN<AVMediaType(AVCodecID)>>("avcodec_get_type");
-  avcodec_get_name = library_.getProcAddress<PFN<const char*(AVCodecID)>>("avcodec_get_name");
-  av_codec_iterate = library_.getProcAddress<PFN<const AVCodec*(void**)>>("av_codec_iterate");
-  av_codec_is_decoder = library_.getProcAddress<PFN<int(const AVCodec*)>>("av_codec_is_decoder");
-  av_codec_is_encoder = library_.getProcAddress<PFN<int(const AVCodec*)>>("av_codec_is_encoder");
-  av_packet_alloc = library_.getProcAddress<PFN<AVPacket*()>>("av_packet_alloc");
-  av_packet_free = library_.getProcAddress<PFN<void(AVPacket**)>>("av_packet_free");
-  av_packet_unref = library_.getProcAddress<PFN<void(AVPacket*)>>("av_packet_unref");
-  av_packet_ref = library_.getProcAddress<PFN<int(AVPacket*, const AVPacket*)>>("av_packet_ref");
-  av_packet_clone = library_.getProcAddress<PFN<AVPacket*(const AVPacket*)>>("av_packet_clone");
-  av_packet_move_ref = library_.getProcAddress<PFN<void(AVPacket*, AVPacket*)>>("av_packet_move_ref");
-  av_new_packet = library_.getProcAddress<PFN<int(AVPacket*, int)>>("av_new_packet");
-  av_grow_packet = library_.getProcAddress<PFN<int(AVPacket*, int)>>("av_grow_packet");
-  av_shrink_packet = library_.getProcAddress<PFN<void(AVPacket*, int)>>("av_shrink_packet");
-
-  av_parser_init = library_.getProcAddress<PFN<AVCodecParserContext*(int)>>("av_parser_init");
-  av_parser_parse2 = library_.getProcAddress<PFN<int(AVCodecParserContext*, AVCodecContext*, uint8_t**, int*, const uint8_t*, int, int64_t, int64_t, int64_t)>>("av_parser_parse2");
-  av_parser_close = library_.getProcAddress<PFN<void(AVCodecParserContext*)>>("av_parser_close");
-
-  if (!avcodec_find_decoder || !avcodec_alloc_context3 || !avcodec_open2 ||
-      !avcodec_free_context || !avcodec_send_packet || !avcodec_receive_frame) {
+  if (!loadFFmpegLibrary(library_, "avcodec", LIBAVCODEC_VERSION_MAJOR, [&](auto resolve) {
+        return resolve(avcodec_find_decoder, "avcodec_find_decoder") &&
+               resolve(avcodec_find_encoder, "avcodec_find_encoder") &&
+               resolve(avcodec_alloc_context3, "avcodec_alloc_context3") &&
+               resolve(avcodec_open2, "avcodec_open2") &&
+               resolve(avcodec_free_context, "avcodec_free_context") &&
+               resolve(avcodec_send_packet, "avcodec_send_packet") &&
+               resolve(avcodec_receive_frame, "avcodec_receive_frame") &&
+               resolve(avcodec_send_frame, "avcodec_send_frame") &&
+               resolve(avcodec_receive_packet, "avcodec_receive_packet") &&
+               resolve(avcodec_flush_buffers, "avcodec_flush_buffers") &&
+               resolve(avcodec_get_type, "avcodec_get_type") &&
+               resolve(avcodec_get_name, "avcodec_get_name") &&
+               resolve(av_codec_iterate, "av_codec_iterate") &&
+               resolve(av_codec_is_decoder, "av_codec_is_decoder") &&
+               resolve(av_codec_is_encoder, "av_codec_is_encoder") &&
+               resolve(av_packet_alloc, "av_packet_alloc") &&
+               resolve(av_packet_free, "av_packet_free") &&
+               resolve(av_packet_unref, "av_packet_unref") &&
+               resolve(av_packet_ref, "av_packet_ref") &&
+               resolve(av_packet_clone, "av_packet_clone") &&
+               resolve(av_packet_move_ref, "av_packet_move_ref") &&
+               resolve(av_new_packet, "av_new_packet") &&
+               resolve(av_grow_packet, "av_grow_packet") &&
+               resolve(av_shrink_packet, "av_shrink_packet") &&
+               resolve(av_parser_init, "av_parser_init") &&
+               resolve(av_parser_parse2, "av_parser_parse2") &&
+               resolve(av_parser_close, "av_parser_close");
+      })) {
     return false;
   }
 
@@ -719,16 +703,8 @@ struct DynamicFFmpegDescriptors {
   StringArena strings;
 };
 
-static DynamicFFmpegDescriptors FFMPEG_DESCRIPTORS;
-
-void registerFFmpegCodecs(CodecRegistry* registry) noexcept {
-  auto& loader = LibAVCodec::getInstance();
-  if (!loader.load()) return;
-  if (!loader.av_codec_iterate || !loader.av_codec_is_decoder ||
-      !loader.av_codec_is_encoder) {
-    return;
-  }
-
+static auto collectFFmpegCodecs(LibAVCodec& loader) -> DynamicFFmpegDescriptors {
+  DynamicFFmpegDescriptors result;
   void* opaque = nullptr;
   while (const AVCodec* codec = loader.av_codec_iterate(&opaque)) {
     OMCodecId om_id = avCodecIdToOmCodecId(codec->id);
@@ -749,9 +725,9 @@ void registerFFmpegCodecs(CodecRegistry* registry) noexcept {
 
     if (desc->type == OM_MEDIA_NONE) continue;
 
-    desc->name = FFMPEG_DESCRIPTORS.strings.concat("ffmpeg_", codec->name);
+    desc->name = result.strings.concat("ffmpeg_", codec->name);
     if (codec->long_name) {
-      desc->long_name = FFMPEG_DESCRIPTORS.strings.concat(codec->long_name, " (FFmpeg)");
+      desc->long_name = result.strings.concat(codec->long_name, " (FFmpeg)");
     }
 
     desc->vendor = "FFmpeg";
@@ -772,8 +748,18 @@ void registerFFmpegCodecs(CodecRegistry* registry) noexcept {
 
     if (!desc->decoder_factory && !desc->encoder_factory) continue;
 
+    result.descriptors.push_back(std::move(desc));
+  }
+  return result;
+}
+
+void registerFFmpegCodecs(CodecRegistry* registry) noexcept {
+  auto& loader = LibAVCodec::getInstance();
+  if (!loader.load()) return;
+
+  static const auto codecs = collectFFmpegCodecs(loader);
+  for (const auto& desc : codecs.descriptors) {
     registry->registerCodec(desc.get());
-    FFMPEG_DESCRIPTORS.descriptors.push_back(std::move(desc));
   }
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <util/dynamic_loader.hpp>
 #include "avutil.hpp"
@@ -40,7 +41,7 @@ private:
   LibAVFormat& operator=(const LibAVFormat&) = delete;
 
   DynamicLoader library_;
-  bool loaded_ = false;
+  std::atomic<bool> loaded_{false};
   std::mutex load_mutex_;
 };
 

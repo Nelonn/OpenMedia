@@ -1,4 +1,5 @@
 #include "avutil.hpp"
+#include "ffmpeg_loader.hpp"
 
 #include <util/c_log.hpp>
 
@@ -15,44 +16,29 @@ auto LibAVUtil::load() -> bool {
   std::lock_guard<std::mutex> lock(load_mutex_);
   if (loaded_) return true;
 
-#if defined(_WIN32)
-  const char* library_name = "avutil-60.dll";
-#elif defined(OPENMEDIA_FFMPEG_AVUTIL_LIBRARY)
-  const char* library_name = OPENMEDIA_FFMPEG_AVUTIL_LIBRARY;
-#elif defined(__APPLE__)
-  const char* library_name = "libavutil-60.dylib";
-#else
-  const char* library_name = "libavutil-60.so";
-#endif
-
-  library_.open(library_name);
-  if (!library_.success()) {
-    return false;
-  }
-
-  av_malloc = library_.getProcAddress<decltype(av_malloc)>("av_malloc");
-  av_free = library_.getProcAddress<decltype(av_free)>("av_free");
-  av_frame_alloc = library_.getProcAddress<decltype(av_frame_alloc)>("av_frame_alloc");
-  av_frame_free = library_.getProcAddress<decltype(av_frame_free)>("av_frame_free");
-  av_frame_unref = library_.getProcAddress<decltype(av_frame_unref)>("av_frame_unref");
-  av_frame_ref = library_.getProcAddress<decltype(av_frame_ref)>("av_frame_ref");
-  av_frame_clone = library_.getProcAddress<decltype(av_frame_clone)>("av_frame_clone");
-  av_image_fill_arrays = library_.getProcAddress<decltype(av_image_fill_arrays)>("av_image_fill_arrays");
-  av_image_get_buffer_size = library_.getProcAddress<decltype(av_image_get_buffer_size)>("av_image_get_buffer_size");
-  av_get_bytes_per_sample = library_.getProcAddress<decltype(av_get_bytes_per_sample)>("av_get_bytes_per_sample");
-  av_get_sample_fmt = library_.getProcAddress<decltype(av_get_sample_fmt)>("av_get_sample_fmt");
-  av_sample_fmt_is_planar = library_.getProcAddress<decltype(av_sample_fmt_is_planar)>("av_sample_fmt_is_planar");
-  av_get_pix_fmt = library_.getProcAddress<decltype(av_get_pix_fmt)>("av_get_pix_fmt");
-  av_get_pix_fmt_name = library_.getProcAddress<decltype(av_get_pix_fmt_name)>("av_get_pix_fmt_name");
-  av_get_sample_fmt_name = library_.getProcAddress<decltype(av_get_sample_fmt_name)>("av_get_sample_fmt_name");
-  av_dict_set = library_.getProcAddress<PFN<int(AVDictionary**, const char*, const char*, int)>>("av_dict_set");
-  av_dict_free = library_.getProcAddress<PFN<void(AVDictionary**)>>("av_dict_free");
-  av_get_media_type_string = library_.getProcAddress<PFN<const char*(AVMediaType)>>("av_get_media_type_string");
-  av_log_set_callback = library_.getProcAddress<PFN<void(void (*)(void*, int, const char*, va_list))>>("av_log_set_callback");
-  av_frame_get_side_data = library_.getProcAddress<PFN<AVFrameSideData*(const AVFrame*, AVFrameSideDataType)>>("av_frame_get_side_data");
-  av_frame_new_side_data = library_.getProcAddress<PFN<AVFrameSideData*(AVFrame*, AVFrameSideDataType, size_t)>>("av_frame_new_side_data");
-
-  if (!av_malloc || !av_free || !av_frame_alloc || !av_frame_free || !av_frame_unref) {
+  if (!loadFFmpegLibrary(library_, "avutil", LIBAVUTIL_VERSION_MAJOR, [&](auto resolve) {
+        return resolve(av_malloc, "av_malloc") &&
+               resolve(av_free, "av_free") &&
+               resolve(av_frame_alloc, "av_frame_alloc") &&
+               resolve(av_frame_free, "av_frame_free") &&
+               resolve(av_frame_unref, "av_frame_unref") &&
+               resolve(av_frame_ref, "av_frame_ref") &&
+               resolve(av_frame_clone, "av_frame_clone") &&
+               resolve(av_image_fill_arrays, "av_image_fill_arrays") &&
+               resolve(av_image_get_buffer_size, "av_image_get_buffer_size") &&
+               resolve(av_get_bytes_per_sample, "av_get_bytes_per_sample") &&
+               resolve(av_get_sample_fmt, "av_get_sample_fmt") &&
+               resolve(av_sample_fmt_is_planar, "av_sample_fmt_is_planar") &&
+               resolve(av_get_pix_fmt, "av_get_pix_fmt") &&
+               resolve(av_get_pix_fmt_name, "av_get_pix_fmt_name") &&
+               resolve(av_get_sample_fmt_name, "av_get_sample_fmt_name") &&
+               resolve(av_dict_set, "av_dict_set") &&
+               resolve(av_dict_free, "av_dict_free") &&
+               resolve(av_get_media_type_string, "av_get_media_type_string") &&
+               resolve(av_log_set_callback, "av_log_set_callback") &&
+               resolve(av_frame_get_side_data, "av_frame_get_side_data") &&
+               resolve(av_frame_new_side_data, "av_frame_new_side_data");
+      })) {
     return false;
   }
 

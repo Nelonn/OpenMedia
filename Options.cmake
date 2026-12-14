@@ -12,7 +12,11 @@ option(OPENMEDIA_INSTALL "Install OpenMedia" ON)
 option(OPENMEDIA_STATIC "Build static OpenMedia instead of shared" OFF)
 
 # Universal
-option(OPENMEDIA_FFMPEG "FFmpeg" ${LINUX})
+set(_ffmpeg_default OFF)
+if (WIN32 OR LINUX OR CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set(_ffmpeg_default ON)
+endif ()
+option(OPENMEDIA_FFMPEG "Enable FFmpeg when development headers are available" ${_ffmpeg_default})
 
 # Container
 option(OPENMEDIA_MATROSKA "MKV/MKA/WEBM" ON)

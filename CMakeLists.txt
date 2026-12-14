@@ -271,15 +271,14 @@ if (OPENMEDIA_VAAPI)
 endif ()
 
 if (OPENMEDIA_FFMPEG)
-    find_package(FFMPEG COMPONENTS avformat avcodec avutil)
+    include(cmake/ffmpeg.cmake)
+    openmedia_find_ffmpeg()
 
-    if (FFMPEG_FOUND)
-        target_include_directories(OpenMedia PRIVATE ${FFMPEG_INCLUDE_DIRS})
-        if (APPLE)
+    if (OPENMEDIA_FFMPEG_INCLUDE_DIR)
+        target_include_directories(OpenMedia PRIVATE "${OPENMEDIA_FFMPEG_INCLUDE_DIR}")
+        if (OPENMEDIA_FFMPEG_RUNTIME_DIR)
             target_compile_definitions(OpenMedia PRIVATE
-                    "OPENMEDIA_FFMPEG_AVUTIL_LIBRARY=\"${FFMPEG_avutil_LIBRARY}\""
-                    "OPENMEDIA_FFMPEG_AVCODEC_LIBRARY=\"${FFMPEG_avcodec_LIBRARY}\""
-                    "OPENMEDIA_FFMPEG_AVFORMAT_LIBRARY=\"${FFMPEG_avformat_LIBRARY}\"")
+                    "OPENMEDIA_FFMPEG_RUNTIME_DIR=\"${OPENMEDIA_FFMPEG_RUNTIME_DIR}\"")
         endif ()
         target_sources(OpenMedia PRIVATE src/avutil.cpp src/avutil.hpp)
         target_sources(OpenMedia PRIVATE src/avcodec.cpp src/avcodec.hpp)
