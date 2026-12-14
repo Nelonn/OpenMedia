@@ -134,6 +134,8 @@ void FormatDetector::addStandardImages() {
     const uint32_t v0 = load_u32(data.data());
     if (data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) return DetectedFormat::fromContainer(OM_CONTAINER_JPEG);
     if (v0 == magic_u32(0x89, 'P', 'N', 'G')) return DetectedFormat::fromContainer(OM_CONTAINER_PNG);
+    if (v0 == magic_u32('G', 'I', 'F', '8') && data.size() >= 6 &&
+        (data[4] == '7' || data[4] == '9') && data[5] == 'a') return DetectedFormat::fromContainer(OM_CONTAINER_GIF);
     if (v0 == magic_u32('R', 'I', 'F', 'F') && data.size() >= 12 && load_u32(data.data() + 8) == magic_u32('W', 'E', 'B', 'P')) return DetectedFormat::fromContainer(OM_CONTAINER_WEBP);
     if ((v0 & 0xFFFF) == magic_u32('B', 'M', 0, 0)) return DetectedFormat::fromContainer(OM_CONTAINER_BMP);
     if (v0 == magic_u32(0x49, 0x49, 0x2A, 0x00) || v0 == magic_u32(0x4D, 0x4D, 0x00, 0x2A)) {

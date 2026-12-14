@@ -20,13 +20,13 @@ class WEBPDemuxer final : public BaseDemuxer {
   WebPData webp_data_ = {};
   WebPDemuxer* demuxer_ = nullptr;
 
-  WebPIterator iter_ = {};
-  bool iter_valid_ = false;
+  std::unique_ptr<WebPAnimDecoder, decltype(&WebPAnimDecoderDelete)> animation_ {nullptr, WebPAnimDecoderDelete};
+  std::vector<int64_t> times_ {0};
   int next_frame_n_ = 1;
 
 public:
   ~WEBPDemuxer() override {
-    releaseIter();
+    animation_.reset();
     if (demuxer_) {
       WebPDemuxDelete(demuxer_);
       demuxer_ = nullptr;
@@ -74,12 +74,24 @@ public:
       return OM_FORMAT_PARSE_FAILED;
     }
 
-    duration_ms_ = calcTotalDuration();
+    if (is_animated_) {
+      if (size_t(width_) * height_ > 4096 * 2160) return OM_FORMAT_PARSE_FAILED;
+      animation_.reset(WebPAnimDecoderNew(&webp_data_, nullptr));
+      if (!animation_) return OM_FORMAT_PARSE_FAILED;
+      for (int i = 1; i <= frame_count_; ++i) {
+        WebPIterator it {};
+        if (!WebPDemuxGetFrame(demuxer_, i, &it)) return OM_FORMAT_PARSE_FAILED;
+        times_.push_back(times_.back() + (it.duration > 0 ? it.duration : 100));
+        WebPDemuxReleaseIterator(&it);
+      }
+      duration_ms_ = times_.back();
+    }
 
     Track track;
     track.index = 0;
-    track.format.type = OM_MEDIA_IMAGE;
-    track.format.codec_id = OM_CODEC_WEBP;
+    track.format.type = is_animated_ ? OM_MEDIA_VIDEO : OM_MEDIA_IMAGE;
+    track.format.codec_id = is_animated_ ? OM_CODEC_RAW_VIDEO : OM_CODEC_WEBP;
+    if (is_animated_) track.format.video.format = OM_FORMAT_R8G8B8A8;
     track.time_base = {1, 1000}; // milliseconds
     track.duration = duration_ms_ > 0 ? duration_ms_ : frame_count_;
     track.format.video.width = width_;
@@ -98,84 +110,39 @@ public:
       return Err(OM_FORMAT_END_OF_FILE);
     }
 
-    releaseIter();
-    if (!WebPDemuxGetFrame(demuxer_, next_frame_n_, &iter_)) {
-      return Err(OM_FORMAT_END_OF_FILE);
-    }
-    iter_valid_ = true;
-
     Packet pkt;
     pkt.stream_index = 0;
     pkt.is_keyframe = true;
-
-    pkt.pts = calcCumulativeDelay(next_frame_n_ - 1);
-    pkt.dts = pkt.pts;
-    pkt.pos = -1;
-
-    pkt.allocate(iter_.fragment.size);
-    memcpy(pkt.bytes.data(), iter_.fragment.bytes, iter_.fragment.size);
-
+    pkt.pts = pkt.dts = times_[next_frame_n_ - 1];
+    if (animation_) {
+      uint8_t* rgba = nullptr;
+      int end_ms = 0;
+      if (!WebPAnimDecoderGetNext(animation_.get(), &rgba, &end_ms)) return Err(OM_FORMAT_PARSE_FAILED);
+      pkt.duration = times_[next_frame_n_] - pkt.pts;
+      const auto size = size_t(width_) * height_ * 4;
+      pkt.allocate(size);
+      std::memcpy(pkt.bytes.data(), rgba, size);
+    } else {
+      pkt.allocate(file_buf_.size());
+      std::memcpy(pkt.bytes.data(), file_buf_.data(), file_buf_.size());
+    }
     ++next_frame_n_;
     return Ok(std::move(pkt));
   }
 
-  auto seek(int32_t stream_idx, int64_t timestamp, SeekMode mode) -> OMError override {
-    if (!is_animated_) {
-      next_frame_n_ = 1;
-      return OM_SUCCESS;
+  auto seek(int32_t stream, int64_t timestamp, SeekMode mode) -> OMError override {
+    next_frame_n_ = 1;
+    if (!animation_) return OM_SUCCESS;
+    WebPAnimDecoderReset(animation_.get());
+    const auto target = stream < 0 ? timestamp / 1000 : timestamp;
+    while (next_frame_n_ < frame_count_ && times_[next_frame_n_ - 1] < target &&
+           (times_[next_frame_n_] <= target || mode == SeekMode::NEXT_SYNC)) {
+      uint8_t* rgba = nullptr;
+      int end_ms = 0;
+      if (!WebPAnimDecoderGetNext(animation_.get(), &rgba, &end_ms)) return OM_FORMAT_PARSE_FAILED;
+      ++next_frame_n_;
     }
-
-    if (stream_idx >= 0) {
-      timestamp *= 1000;
-    }
-
-    int target = 1;
-    int64_t t = 0;
-    for (int i = 1; i <= frame_count_; ++i) {
-      WebPIterator it;
-      if (!WebPDemuxGetFrame(demuxer_, i, &it)) break;
-      if (t > timestamp) {
-        WebPDemuxReleaseIterator(&it);
-        break;
-      }
-      t += it.duration * 1000;
-      target = i;
-      WebPDemuxReleaseIterator(&it);
-    }
-
-    releaseIter();
-    next_frame_n_ = target;
     return OM_SUCCESS;
-  }
-
-private:
-  void releaseIter() {
-    if (iter_valid_) {
-      WebPDemuxReleaseIterator(&iter_);
-      iter_valid_ = false;
-    }
-  }
-
-  auto calcTotalDuration() const -> int64_t {
-    int64_t total = 0;
-    for (int i = 1; i <= frame_count_; ++i) {
-      WebPIterator it;
-      if (!WebPDemuxGetFrame(demuxer_, i, &it)) break;
-      total += it.duration;
-      WebPDemuxReleaseIterator(&it);
-    }
-    return total;
-  }
-
-  auto calcCumulativeDelay(int frames_before) const -> int64_t {
-    int64_t t = 0;
-    for (int i = 1; i <= frames_before && i <= frame_count_; ++i) {
-      WebPIterator it;
-      if (!WebPDemuxGetFrame(demuxer_, i, &it)) break;
-      t += it.duration;
-      WebPDemuxReleaseIterator(&it);
-    }
-    return t;
   }
 };
 
