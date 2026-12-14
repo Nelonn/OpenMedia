@@ -62,3 +62,4 @@ option(OPENMEDIA_AMF "AMD AMF" ${WIN32}) # Also available on Linux, but everyone
 option(OPENMEDIA_NVIDIA "NVIDIA Video (NVENC/NVDEC)" ${WIN32_LINUX})
 
 option(OPENMEDIA_EXAMPLES "Enable examples" OFF)
+option(OPENMEDIA_TESTS "Enable tests (ctest)" OFF)

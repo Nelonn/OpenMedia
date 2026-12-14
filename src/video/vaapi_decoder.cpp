@@ -146,6 +146,8 @@ struct SessionParams {
   uint32_t width = 0;
   uint32_t height = 0;
   size_t surfaces = 0;
+  // The context must be exactly width x height, not merely large enough: see h265Session.
+  bool exact_size = false;
 };
 
 struct H264Slice {
@@ -422,8 +424,11 @@ private:
   // A new session loses every reference the old one held.
   auto ensureSession(const SessionParams& want) -> OMError {
     auto& libva = LibVA::getInstance();
+    const bool size_fits = want.exact_size || session_.exact_size
+                               ? want.width == session_.width && want.height == session_.height
+                               : want.width <= session_.width && want.height <= session_.height;
     if (pool_ && context_ != VA_INVALID_ID && session_.profile == want.profile &&
-        session_.rt_format == want.rt_format && want.width <= session_.width && want.height <= session_.height) {
+        session_.rt_format == want.rt_format && size_fits) {
       if (pool_->size() < want.surfaces) pool_->grow(want.surfaces);
       return OM_SUCCESS;
     }
@@ -1065,8 +1070,15 @@ private:
     } else {
       return std::nullopt;
     }
-    params.width = vaapi::alignUp(static_cast<uint32_t>(sps.pic_width_in_luma_samples), 16u);
-    params.height = vaapi::alignUp(static_cast<uint32_t>(sps.pic_height_in_luma_samples), 16u);
+    // Exactly the coded size, as ffmpeg does, never rounded up. Mesa's VCN takes the picture size
+    // from the context, so a 1608-line picture in a 1616-line context makes the decoder treat the
+    // 8 lines below it, which no slice ever writes, as part of every reference: motion vectors
+    // that point past the bottom edge read them instead of the replicated edge (8.5.3.3.3.1).
+    // What lies there is whatever the surface held before, so the bottom of each picture went
+    // wrong, spread upwards through the GOP, and differed with what was decoded before a seek.
+    params.width = static_cast<uint32_t>(sps.pic_width_in_luma_samples);
+    params.height = static_cast<uint32_t>(sps.pic_height_in_luma_samples);
+    params.exact_size = true;
     const int layer = std::clamp(sps.max_sub_layers_minus1, 0, 7);
     const size_t dpb = static_cast<size_t>(std::clamp(sps.sps_max_dec_pic_buffering_minus1[layer] + 1, 1, 16));
     params.surfaces = dpb + dx_h265::reorderDepth(sps) + reorder_extra_ + 1 + slack();

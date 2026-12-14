@@ -538,3 +538,8 @@ endif ()
 if (OPENMEDIA_EXAMPLES)
     add_subdirectory(example)
 endif ()
+
+if (OPENMEDIA_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif ()
