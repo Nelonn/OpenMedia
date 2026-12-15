@@ -2,6 +2,7 @@
 #include "ffmpeg_loader.hpp"
 #include <algorithm>
 #include <cstring>
+#include <string>
 #include <string_view>
 #include <memory>
 #include <openmedia/codec_api.hpp>
@@ -710,45 +711,58 @@ static auto collectFFmpegCodecs(LibAVCodec& loader) -> DynamicFFmpegDescriptors 
     OMCodecId om_id = avCodecIdToOmCodecId(codec->id);
     if (om_id == OM_CODEC_NONE) continue;
 
-    auto desc = std::make_unique<CodecDescriptor>();
-    desc->codec_id = om_id;
+    const bool is_decoder = loader.av_codec_is_decoder(codec) != 0;
+    const bool is_encoder = loader.av_codec_is_encoder(codec) != 0;
+    if (!is_decoder && !is_encoder) continue;
 
-    if (om_id == OM_CODEC_JPEG || om_id == OM_CODEC_PNG || om_id == OM_CODEC_WEBP ||
-        om_id == OM_CODEC_BMP || om_id == OM_CODEC_TIFF || om_id == OM_CODEC_GIF ||
-        om_id == OM_CODEC_TGA) {
-      desc->type = OM_MEDIA_IMAGE;
+    // FFmpeg lists a decoder and an encoder of the same name ("dca", "aac", ...) as two separate
+    // AVCodecs. The registry keys descriptors by name and rejects the second, so fold them into
+    // one descriptor or the decoder is lost whenever the encoder is iterated first.
+    const std::string key = std::string("ffmpeg_") + codec->name;
+    auto existing = std::find_if(result.descriptors.begin(), result.descriptors.end(), [&](const auto& d) {
+      return d->name == key;
+    });
+    CodecDescriptor* desc = nullptr;
+    std::unique_ptr<CodecDescriptor> fresh;
+    if (existing != result.descriptors.end()) {
+      desc = existing->get();
     } else {
-      desc->type = (codec->type == AVMEDIA_TYPE_VIDEO) ? OM_MEDIA_VIDEO : (codec->type == AVMEDIA_TYPE_AUDIO)  ? OM_MEDIA_AUDIO
-                                                                      : (codec->type == AVMEDIA_TYPE_SUBTITLE) ? OM_MEDIA_SUBTITLE
-                                                                                                               : OM_MEDIA_NONE;
+      fresh = std::make_unique<CodecDescriptor>();
+      desc = fresh.get();
+      desc->codec_id = om_id;
+
+      if (om_id == OM_CODEC_JPEG || om_id == OM_CODEC_PNG || om_id == OM_CODEC_WEBP ||
+          om_id == OM_CODEC_BMP || om_id == OM_CODEC_TIFF || om_id == OM_CODEC_GIF ||
+          om_id == OM_CODEC_TGA) {
+        desc->type = OM_MEDIA_IMAGE;
+      } else {
+        desc->type = (codec->type == AVMEDIA_TYPE_VIDEO) ? OM_MEDIA_VIDEO : (codec->type == AVMEDIA_TYPE_AUDIO)  ? OM_MEDIA_AUDIO
+                                                                        : (codec->type == AVMEDIA_TYPE_SUBTITLE) ? OM_MEDIA_SUBTITLE
+                                                                                                                 : OM_MEDIA_NONE;
+      }
+      if (desc->type == OM_MEDIA_NONE) continue;
+
+      desc->name = result.strings.concat("ffmpeg_", codec->name);
+      if (codec->long_name) {
+        desc->long_name = result.strings.concat(codec->long_name, " (FFmpeg)");
+      }
+      desc->vendor = "FFmpeg";
     }
-
-    if (desc->type == OM_MEDIA_NONE) continue;
-
-    desc->name = result.strings.concat("ffmpeg_", codec->name);
-    if (codec->long_name) {
-      desc->long_name = result.strings.concat(codec->long_name, " (FFmpeg)");
-    }
-
-    desc->vendor = "FFmpeg";
 
     // av_codec_iterate yields each implementation ("vvc", "libvvenc"), so a descriptor opens
     // exactly its own AVCodec rather than the id's default.
-    if (loader.av_codec_is_decoder(codec)) {
+    if (is_decoder) {
       desc->decoder_factory = [codec] {
         return std::make_unique<FFmpegDecoder>(codec);
       };
     }
-
-    if (loader.av_codec_is_encoder(codec)) {
+    if (is_encoder) {
       desc->encoder_factory = [codec] {
         return std::make_unique<FFmpegEncoder>(codec);
       };
     }
 
-    if (!desc->decoder_factory && !desc->encoder_factory) continue;
-
-    result.descriptors.push_back(std::move(desc));
+    if (fresh) result.descriptors.push_back(std::move(fresh));
   }
   return result;
 }
