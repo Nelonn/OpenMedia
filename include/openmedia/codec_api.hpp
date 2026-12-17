@@ -259,6 +259,7 @@ public:
 enum CodecFlags : uint8_t {
   NONE = 0,
   HARDWARE = 1 << 0,
+  FALLBACK = 1 << 1,
 };
 
 struct OPENMEDIA_ABI AudioCodecCaps {

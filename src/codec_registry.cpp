@@ -13,14 +13,17 @@ auto CodecRegistry::registerCodec(const CodecDescriptor* descriptor) noexcept ->
       descriptor->type == OM_MEDIA_NONE ||
       descriptor->name.empty() ||
       name_table.contains(descriptor->name)) return false;
-  codec_table.emplace(descriptor->codec_id, descriptor);
+  auto& codecs = codec_table[descriptor->codec_id];
+  const auto isFallback = [](const CodecDescriptor* codec) { return (codec->flags & FALLBACK) != 0; };
+  const auto at = isFallback(descriptor) ? codecs.end() : std::find_if(codecs.begin(), codecs.end(), isFallback);
+  codecs.insert(at, descriptor);
   name_table.emplace(descriptor->name, descriptor);
   return true;
 }
 
 auto CodecRegistry::getCodec(OMCodecId codec_id) const noexcept -> const CodecDescriptor* {
-  auto it = codec_table.find(codec_id);
-  return (it != codec_table.end()) ? it->second : nullptr;
+  const auto it = codec_table.find(codec_id);
+  return it != codec_table.end() && !it->second.empty() ? it->second.front() : nullptr;
 }
 
 auto CodecRegistry::getCodecByName(std::string_view name) const noexcept -> const CodecDescriptor* {
@@ -30,70 +33,58 @@ auto CodecRegistry::getCodecByName(std::string_view name) const noexcept -> cons
 
 auto CodecRegistry::getAllCodecs() const -> std::vector<const CodecDescriptor*> {
   std::vector<const CodecDescriptor*> result;
-  result.reserve(codec_table.size());
-  for (const auto& [id, descriptor] : codec_table) {
-    result.push_back(descriptor);
+  result.reserve(name_table.size());
+  for (const auto& [id, codecs] : codec_table) {
+    result.insert(result.end(), codecs.begin(), codecs.end());
   }
   return result;
 }
 
 auto CodecRegistry::getCodecsByType(OMMediaType type) const -> std::vector<const CodecDescriptor*> {
   std::vector<const CodecDescriptor*> result;
-  for (const auto& [id, descriptor] : codec_table) {
-    if (descriptor->type == type) {
-      result.push_back(descriptor);
+  for (const auto& [id, codecs] : codec_table) {
+    for (const auto* descriptor : codecs) {
+      if (descriptor->type == type) result.push_back(descriptor);
     }
   }
   return result;
 }
 
 auto CodecRegistry::getCodecsByCodecId(OMCodecId codec_id) const -> std::vector<const CodecDescriptor*> {
-  std::vector<const CodecDescriptor*> result;
-  auto [begin, end] = codec_table.equal_range(codec_id);
-  for (auto it = begin; it != end; ++it) {
-    result.push_back(it->second);
-  }
-  return result;
+  const auto it = codec_table.find(codec_id);
+  if (it == codec_table.end()) return {};
+  return it->second;
 }
 
 auto CodecRegistry::createDecoder(OMCodecId codec_id) const noexcept -> std::unique_ptr<Decoder> {
-  auto [begin, end] = codec_table.equal_range(codec_id);
-  for (auto it = begin; it != end; ++it) {
-    const auto* descriptor = it->second;
-    if (descriptor->isDecoding()) {
-      return descriptor->decoder_factory();
-    }
+  for (const auto* descriptor : getCodecsByCodecId(codec_id)) {
+    if (descriptor->isDecoding()) return descriptor->decoder_factory();
   }
   return {};
 }
 
 auto CodecRegistry::createEncoder(OMCodecId codec_id) const noexcept -> std::unique_ptr<Encoder> {
-  auto [begin, end] = codec_table.equal_range(codec_id);
-  for (auto it = begin; it != end; ++it) {
-    const auto* descriptor = it->second;
-    if (descriptor->isEncoding()) {
-      return descriptor->encoder_factory();
-    }
+  for (const auto* descriptor : getCodecsByCodecId(codec_id)) {
+    if (descriptor->isEncoding()) return descriptor->encoder_factory();
   }
   return {};
 }
 
 auto CodecRegistry::hasCodec(OMCodecId codec_id) const noexcept -> bool {
-  return codec_table.contains(codec_id);
+  const auto it = codec_table.find(codec_id);
+  return it != codec_table.end() && !it->second.empty();
 }
 
 auto CodecRegistry::hasDecoder(OMCodecId codec_id) const noexcept -> bool {
-  auto [begin, end] = codec_table.equal_range(codec_id);
-  return std::any_of(begin, end, [](const auto& pair) {
-    return pair.second->isDecoding();
-  });
+  const auto it = codec_table.find(codec_id);
+  return it != codec_table.end() &&
+         std::any_of(it->second.begin(), it->second.end(), [](const auto* codec) { return codec->isDecoding(); });
 }
 
 auto CodecRegistry::hasEncoder(OMCodecId codec_id) const noexcept -> bool {
-  auto [begin, end] = codec_table.equal_range(codec_id);
-  return std::any_of(begin, end, [](const auto& pair) {
-    return pair.second->isEncoding();
-  });
+  const auto it = codec_table.find(codec_id);
+  return it != codec_table.end() &&
+         std::any_of(it->second.begin(), it->second.end(), [](const auto* codec) { return codec->isEncoding(); });
 }
 
 void registerBuiltInCodecs(CodecRegistry* registry) noexcept {

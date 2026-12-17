@@ -10,7 +10,7 @@
 namespace openmedia {
 
 struct OPENMEDIA_ABI CodecRegistry {
-  std::unordered_multimap<OMCodecId, const CodecDescriptor*> codec_table;
+  std::unordered_map<OMCodecId, std::vector<const CodecDescriptor*>> codec_table;
   std::unordered_map<std::string_view, const CodecDescriptor*> name_table;
 
   CodecRegistry();

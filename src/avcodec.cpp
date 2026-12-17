@@ -747,6 +747,10 @@ static auto collectFFmpegCodecs(LibAVCodec& loader) -> DynamicFFmpegDescriptors 
         desc->long_name = result.strings.concat(codec->long_name, " (FFmpeg)");
       }
       desc->vendor = "FFmpeg";
+      desc->flags = FALLBACK;
+    }
+    if (codec->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID)) {
+      desc->flags = static_cast<CodecFlags>(desc->flags | HARDWARE);
     }
 
     // av_codec_iterate yields each implementation ("vvc", "libvvenc"), so a descriptor opens
