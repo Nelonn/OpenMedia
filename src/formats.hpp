@@ -17,6 +17,7 @@ extern const FormatDescriptor FORMAT_MP3;
 extern const FormatDescriptor FORMAT_WAV;
 extern const FormatDescriptor FORMAT_FLAC;
 extern const FormatDescriptor FORMAT_OGG;
+extern const FormatDescriptor FORMAT_TRUEHD;
 
 // Image
 extern const FormatDescriptor FORMAT_PNG;

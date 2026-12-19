@@ -636,6 +636,7 @@ auto buildRepresentation(const xml::Node& node, const MediaAttrs& inherited_attr
     // Nothing said what this is; the codec string is the last clue available.
     rep.mime_type = rep.codecs.starts_with("mp4a") || rep.codecs.starts_with("opus") ||
                             rep.codecs.starts_with("ac-3") || rep.codecs.starts_with("ec-3") ||
+                            rep.codecs.starts_with("mlpa") ||
                             rep.codecs.starts_with("flac")
                         ? "audio/mp4"
                         : "video/mp4";

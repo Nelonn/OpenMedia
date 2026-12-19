@@ -125,6 +125,11 @@ void FormatDetector::addStandardAudio() {
       if (v8 == magic_u32('M', '4', 'A', ' ')) return DetectedFormat::fromContainer(OM_CONTAINER_M4A);
     }
     if (v0 == magic_u32('M', 'a', 'c', ' ')) return DetectedFormat::fromContainer(OM_CONTAINER_APE);
+    // A raw TrueHD stream opens on an access unit with a major sync behind its 4-byte header.
+    if (data.size() >= 8 && data[4] == 0xF8 && data[5] == 0x72 && data[6] == 0x6F &&
+        data[7] == 0xBA) {
+      return DetectedFormat::fromContainer(OM_CONTAINER_TRUEHD);
+    }
     return DetectedFormat::unknown();
   });
 }

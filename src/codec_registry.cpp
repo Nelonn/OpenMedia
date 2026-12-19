@@ -223,12 +223,24 @@ void registerBuiltInCodecs(CodecRegistry* registry) noexcept {
 #endif
 
   // Image codecs
+#if defined(OPENMEDIA_PNG)
   registry->registerCodec(&CODEC_PNG);
+#endif
+#if defined(OPENMEDIA_JPEG)
   registry->registerCodec(&CODEC_JPEG);
+#endif
+#if defined(OPENMEDIA_WEBP)
   registry->registerCodec(&CODEC_WEBP);
+#endif
+#if defined(OPENMEDIA_GIF)
   registry->registerCodec(&CODEC_GIF);
+#endif
+#if defined(OPENMEDIA_TGA)
   registry->registerCodec(&CODEC_TGA);
+#endif
+#if defined(OPENMEDIA_BMP)
   registry->registerCodec(&CODEC_BMP);
+#endif
 #if defined(OPENMEDIA_TIFF)
   registry->registerCodec(&CODEC_TIFF);
 #endif

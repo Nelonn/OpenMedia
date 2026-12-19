@@ -1456,6 +1456,7 @@ private:
     if (strcmp(id, "A_PCM/INT/BIG") == 0) return OM_CODEC_PCM_S16BE;
     if (strcmp(id, "A_AC3") == 0) return OM_CODEC_AC3;
     if (strcmp(id, "A_EAC3") == 0) return OM_CODEC_EAC3;
+    if (strcmp(id, "A_TRUEHD") == 0) return OM_CODEC_TRUEHD;
     if (strcmp(id, "A_DTS") == 0) return OM_CODEC_DTS;
     if (strcmp(id, "A_DTS/EXPRESS") == 0) return OM_CODEC_DTS;
     if (strcmp(id, "A_DTS/LOSSLESS") == 0) return OM_CODEC_DTS;
@@ -1870,6 +1871,8 @@ private:
         return "A_AC3";
       case OM_CODEC_EAC3:
         return "A_EAC3";
+      case OM_CODEC_TRUEHD:
+        return "A_TRUEHD";
       case OM_CODEC_DTS:
         if (profile == OM_PROFILE_DTS_HD_MA) return "A_DTS/LOSSLESS";
         if (profile == OM_PROFILE_DTS_EXPRESS) return "A_DTS/EXPRESS";

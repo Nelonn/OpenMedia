@@ -29,6 +29,7 @@ OM_ENUM(OMContainerId, uint32_t) {
   OM_CONTAINER_M4A = OM_MAGIC('m4af'),
   OM_CONTAINER_FLAC = OM_MAGIC('fLaC'),
   OM_CONTAINER_APE = OM_MAGIC('Mac '),
+  OM_CONTAINER_TRUEHD = OM_MAGIC('mlpa'), // raw TrueHD elementary stream (.thd)
 
   // Image containers
   OM_CONTAINER_JPEG = OM_MAGIC('JPEG'), // JFIF/EXIF

@@ -50,6 +50,7 @@ target_sources(OpenMedia PRIVATE
         include/openmedia/metadata_keys.hpp
         include/openmedia/packet.hpp
         include/openmedia/result.hpp
+        include/openmedia/spdif.hpp
         include/openmedia/track.hpp
         include/openmedia/video.hpp
         src/image/icns.cpp
@@ -68,6 +69,10 @@ target_sources(OpenMedia PRIVATE
         src/util/still_image_muxer.hpp
         src/util/vorbis_comment.hpp
         src/audio/pcm.cpp
+        src/audio/spdif.cpp
+        src/audio/truehd/truehd.cpp
+        src/audio/truehd/truehd.hpp
+        src/audio/truehd/truehd_demuxer.cpp
         src/bitstream_filter.hpp
         src/bmff_demuxer.cpp
         src/bmff_fragment.hpp
@@ -380,17 +385,20 @@ if (OPENMEDIA_WEBP)
     target_sources(OpenMedia PRIVATE src/image/webp_muxer.cpp)
     target_sources(OpenMedia PRIVATE src/image/webp_decoder.cpp)
     target_sources(OpenMedia PRIVATE src/image/webp_encoder.cpp)
+    target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_WEBP)
 endif ()
 
 if (OPENMEDIA_JPEG)
     target_link_libraries(OpenMedia PRIVATE libjpeg-turbo::jpeg-static)
     target_sources(OpenMedia PRIVATE src/image/jpeg_demuxer.cpp)
     target_sources(OpenMedia PRIVATE src/image/jpeg_decoder.cpp)
+    target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_JPEG)
 endif ()
 
 if (OPENMEDIA_BMP)
     target_sources(OpenMedia PRIVATE src/image/bmp_demuxer.cpp)
     target_sources(OpenMedia PRIVATE src/image/bmp_decoder.cpp)
+    target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_BMP)
 endif ()
 
 if (OPENMEDIA_DDS)
@@ -409,6 +417,7 @@ if (OPENMEDIA_GIF)
     target_link_libraries(OpenMedia PRIVATE giflib::giflib)
     target_sources(OpenMedia PRIVATE src/image/gif_demuxer.cpp)
     target_sources(OpenMedia PRIVATE src/image/gif_decoder.cpp)
+    target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_GIF)
 endif ()
 
 if (OPENMEDIA_PNG)
@@ -418,12 +427,14 @@ if (OPENMEDIA_PNG)
     target_sources(OpenMedia PRIVATE src/image/png_muxer.cpp)
     target_sources(OpenMedia PRIVATE src/image/png_decoder.cpp)
     target_sources(OpenMedia PRIVATE src/image/png_encoder.cpp)
+    target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_PNG)
 endif ()
 
 if (OPENMEDIA_TGA)
     target_link_libraries(OpenMedia PRIVATE tga::tga)
     target_sources(OpenMedia PRIVATE src/image/tga_demuxer.cpp)
     target_sources(OpenMedia PRIVATE src/image/tga_decoder.cpp)
+    target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_TGA)
 endif ()
 
 if (OPENMEDIA_WAV)

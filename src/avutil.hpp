@@ -129,6 +129,7 @@ inline auto avCodecIdToOmCodecId(AVCodecID id) -> OMCodecId {
     case AV_CODEC_ID_DTS: return OM_CODEC_DTS;
     case AV_CODEC_ID_AC3: return OM_CODEC_AC3;
     case AV_CODEC_ID_EAC3: return OM_CODEC_EAC3;
+    case AV_CODEC_ID_TRUEHD: return OM_CODEC_TRUEHD;
 #ifdef OPENMEDIA_FFMPEG_HAS_AC4
     case AV_CODEC_ID_AC4: return OM_CODEC_AC4;
 #endif

@@ -93,14 +93,27 @@ void registerBuiltInFormats(FormatRegistry* registry) noexcept {
   registry->registerFormat(&FORMAT_WAV);
   registry->registerFormat(&FORMAT_FLAC);
   registry->registerFormat(&FORMAT_OGG);
+  registry->registerFormat(&FORMAT_TRUEHD);
 
   // Image formats
+#if defined(OPENMEDIA_PNG)
   registry->registerFormat(&FORMAT_PNG);
+#endif
+#if defined(OPENMEDIA_JPEG)
   registry->registerFormat(&FORMAT_JPEG);
+#endif
+#if defined(OPENMEDIA_WEBP)
   registry->registerFormat(&FORMAT_WEBP);
+#endif
+#if defined(OPENMEDIA_GIF)
   registry->registerFormat(&FORMAT_GIF);
+#endif
+#if defined(OPENMEDIA_TGA)
   registry->registerFormat(&FORMAT_TGA);
+#endif
+#if defined(OPENMEDIA_BMP)
   registry->registerFormat(&FORMAT_BMP);
+#endif
 #if defined(OPENMEDIA_TIFF)
   registry->registerFormat(&FORMAT_TIFF);
 #endif

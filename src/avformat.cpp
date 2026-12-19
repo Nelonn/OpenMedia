@@ -413,6 +413,7 @@ static auto omCodecIdToAvCodecId(OMCodecId codec_id) -> AVCodecID {
     case OM_CODEC_PCM_S32LE: return AV_CODEC_ID_PCM_S32LE;
     case OM_CODEC_AC3: return AV_CODEC_ID_AC3;
     case OM_CODEC_EAC3: return AV_CODEC_ID_EAC3;
+    case OM_CODEC_TRUEHD: return AV_CODEC_ID_TRUEHD;
 #ifdef OPENMEDIA_FFMPEG_HAS_AC4
     case OM_CODEC_AC4: return AV_CODEC_ID_AC4;
 #endif

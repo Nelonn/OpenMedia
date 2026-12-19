@@ -5,6 +5,7 @@
 #include <numeric>
 #include <openmedia/codec_defs.h>
 #include <openmedia/log.hpp>
+#include <audio/truehd/truehd.hpp>
 #include <util/bit_reader.hpp>
 #include <util/fifo.hpp>
 #include <util/timescale.hpp>
@@ -42,7 +43,15 @@ enum StreamType : uint8_t {
   STREAM_TYPE_H264 = 0x1B,
   STREAM_TYPE_HEVC = 0x24,
   STREAM_TYPE_AAC_ADTS = 0x0F,
+  // Blu-ray's (HDMV) assignment, not ISO's: Dolby TrueHD, usually with an AC-3 core
+  // multiplexed under the same PID.
+  STREAM_TYPE_TRUEHD = 0x83,
 };
+
+// The stream_id_extension of a PES packet with stream_id 0xFD that carries the AC-3 core of a
+// TrueHD stream rather than the TrueHD access units themselves.
+constexpr uint8_t STREAM_ID_EXTENDED = 0xFD;
+constexpr uint8_t STREAM_ID_EXTENSION_AC3_CORE = 0x76;
 
 constexpr uint32_t AAC_SAMPLE_RATES[] = {96000, 88200, 64000, 48000, 44100, 32000,
                                          24000, 22050, 16000, 12000, 11025, 8000, 7350};
@@ -156,6 +165,15 @@ struct ElementaryStream {
   // Where the next audio frame falls when its PES packet carries no timestamp, which
   // is allowed as long as one came before.
   int64_t audio_cursor = -1;
+
+  // TrueHD: access units are not bound to PES packets, so the tail of one waits here for the
+  // rest. Units are timed as samples counted from the last PES timestamp, which keeps 44.1 kHz
+  // streams, whose units are no whole number of 90 kHz ticks, from drifting.
+  std::vector<uint8_t> unit_carry;
+  truehd::StreamInfo truehd = {};
+  bool truehd_synced = false; // a major sync has been seen since the last loss of framing
+  int64_t anchor = -1;        // the 90 kHz time counting starts from
+  int64_t anchor_samples = 0;
 
   // A video frame's duration needs the next frame, and a packet cannot go before every
   // stream has one to compare, or video overtakes the audio that belongs in front of it.
@@ -307,6 +325,10 @@ public:
     for (ElementaryStream& stream : streams_) {
       stream.continuity = -1;
       stream.audio_cursor = -1;
+      stream.unit_carry.clear();
+      stream.truehd_synced = false;
+      stream.anchor = -1;
+      stream.anchor_samples = 0;
     }
     clock_reference_ = INT64_MIN;
     pat_.reset();
@@ -491,6 +513,10 @@ private:
         stream.codec = OM_CODEC_AAC;
         stream.type = OM_MEDIA_AUDIO;
         break;
+      case STREAM_TYPE_TRUEHD:
+        stream.codec = OM_CODEC_TRUEHD;
+        stream.type = OM_MEDIA_AUDIO;
+        break;
       default:
         // MPEG audio and AC-3 need framing of their own to be timed. The PID is kept so its
         // packets are skipped rather than resynchronised against.
@@ -560,7 +586,136 @@ private:
       emitVideoFrame(stream, payload, pts, dts);
     } else if (stream.codec == OM_CODEC_AAC) {
       emitAdtsFrames(stream, payload, dts);
+    } else if (stream.codec == OM_CODEC_TRUEHD) {
+      // The AC-3 core rides the same PID in PES packets of its own, told apart only here.
+      if (stream_id == STREAM_ID_EXTENDED && streamIdExtension(pes) == STREAM_ID_EXTENSION_AC3_CORE) {
+        return;
+      }
+      emitTrueHdUnits(stream, payload, dts);
     }
+  }
+
+  // ISO/IEC 13818-1 2.4.3.7: the stream_id_extension sits at the end of the PES extension,
+  // behind every optional field the flags announce. -1 when there is none.
+  static auto streamIdExtension(std::span<const uint8_t> pes) -> int {
+    if (pes.size() < 9) return -1;
+    const uint8_t flags = pes[7];
+    if ((flags & 0x01) == 0) return -1; // no PES extension
+    const size_t header_end = 9 + static_cast<size_t>(pes[8]);
+    size_t at = 9;
+    if ((flags & 0xC0) == 0xC0) at += 10;
+    else if ((flags & 0x80) != 0) at += 5;
+    if ((flags & 0x20) != 0) at += 6; // ESCR
+    if ((flags & 0x10) != 0) at += 3; // ES rate
+    if ((flags & 0x08) != 0) at += 1; // DSM trick mode
+    if ((flags & 0x04) != 0) at += 1; // additional copy info
+    if ((flags & 0x02) != 0) at += 2; // previous PES CRC
+    if (at >= header_end || at >= pes.size()) return -1;
+
+    const uint8_t extension = pes[at++];
+    if ((extension & 0x80) != 0) at += 16; // PES private data
+    if ((extension & 0x40) != 0) {         // pack header field
+      if (at >= header_end) return -1;
+      at += 1 + static_cast<size_t>(pes[at]);
+    }
+    if ((extension & 0x20) != 0) at += 2; // program packet sequence counter
+    if ((extension & 0x10) != 0) at += 2; // P-STD buffer
+    if ((extension & 0x01) == 0) return -1; // no second extension, so no stream_id_extension
+    if (at + 2 > header_end || at + 2 > pes.size()) return -1;
+    // PES_extension_field_length, then stream_id_extension_flag (0 when present) and the id.
+    if ((pes[at + 1] & 0x80) != 0) return -1;
+    return pes[at + 1] & 0x7F;
+  }
+
+  // Access units are cut by their own length field, not by PES packets, so the bytes of each
+  // packet join whatever the last left over. Decoding starts at a major sync; until one has
+  // been seen, and after any loss of framing, units are dropped.
+  void emitTrueHdUnits(ElementaryStream& stream, std::span<const uint8_t> payload, int64_t dts) {
+    std::vector<uint8_t>& bytes = stream.unit_carry;
+    // The PES timestamp belongs to the first access unit that starts inside its payload.
+    const size_t fresh_from = bytes.size();
+    bytes.insert(bytes.end(), payload.begin(), payload.end());
+    bool anchored = dts < 0;
+
+    // A major sync whose header is cut off by the end of what has arrived is still to come,
+    // so a failed search keeps that much of the tail.
+    constexpr size_t SYNC_TAIL = truehd::ACCESS_UNIT_HEADER_SIZE + truehd::MAJOR_SYNC_MIN_SIZE;
+    const auto lose_sync = [&](size_t from) -> size_t {
+      stream.truehd_synced = false;
+      const size_t found = truehd::findMajorSync(bytes, from);
+      if (found < bytes.size()) return found;
+      return bytes.size() - std::min(bytes.size() - std::min(from, bytes.size()), SYNC_TAIL);
+    };
+
+    size_t at = stream.truehd_synced ? 0 : lose_sync(0);
+    while (at + truehd::ACCESS_UNIT_HEADER_SIZE <= bytes.size()) {
+      const auto header = truehd::readAccessUnitHeader(std::span(bytes).subspan(at));
+      if (!header) {
+        at = lose_sync(at + 1);
+        continue;
+      }
+      if (at + header->size > bytes.size()) break; // the rest is in the next PES packet
+
+      const std::span<const uint8_t> unit(bytes.data() + at, header->size);
+      size_t sync_size = 0;
+      if (header->major_sync) {
+        const auto info = truehd::readMajorSync(unit);
+        if (!info) {
+          at = lose_sync(at + 1);
+          continue;
+        }
+        stream.truehd = *info;
+        stream.truehd_synced = true;
+        sync_size = info->major_sync_size;
+        describeTrueHd(stream);
+      }
+      if (!stream.truehd_synced ||
+          !truehd::checkAccessUnit(unit, sync_size, stream.truehd.substreams)) {
+        at = lose_sync(at + 1);
+        continue;
+      }
+
+      if (!anchored && at >= fresh_from) {
+        stream.anchor = dts;
+        stream.anchor_samples = 0;
+        anchored = true;
+      }
+
+      const int64_t rate = stream.truehd.sample_rate;
+      const int64_t samples = stream.truehd.samples_per_unit;
+      if (stream.anchor >= 0) {
+        const int64_t start =
+            stream.anchor + rescaleTime(stream.anchor_samples, rate, TS_TIMESCALE);
+        const int64_t end =
+            stream.anchor + rescaleTime(stream.anchor_samples + samples, rate, TS_TIMESCALE);
+
+        Packet packet;
+        packet.allocate(unit.size());
+        std::memcpy(packet.bytes.data(), unit.data(), unit.size());
+        packet.stream_index = stream.track;
+        packet.pts = start;
+        packet.dts = start;
+        packet.duration = end - start;
+        packet.is_keyframe = header->major_sync;
+        stream.staged.push_back(std::move(packet));
+      }
+      // Without a timestamp ever seen there is nothing to place the unit by, so it is dropped.
+      stream.anchor_samples += samples;
+      at += header->size;
+    }
+    bytes.erase(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(std::min(at, bytes.size())));
+  }
+
+  void describeTrueHd(ElementaryStream& stream) {
+    stream.sample_rate = stream.truehd.sample_rate;
+    if (stream.described) return;
+    stream.described = true;
+
+    Track& track = tracks_[static_cast<size_t>(stream.track)];
+    track.format.audio.sample_rate = stream.truehd.sample_rate;
+    track.format.audio.channels = stream.truehd.channels;
+    if (stream.truehd.atmos) track.format.profile = OM_PROFILE_TRUEHD_ATMOS;
+    track.bitrate = stream.truehd.peak_bitrate;
   }
 
   // Nearest epoch in both directions: a step back of over half the range is a stream yet to

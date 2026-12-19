@@ -40,6 +40,10 @@ integration while maintaining a simple, intuitive API.
 | MP3      |    ✅    |    🔧    | minimp3, WMF, FFmpeg    |
 | WAV/PCM  |    ✅    |    ✅    | OpenMedia               |
 | AC3/EAC3 |    ✅    |    -     | OpenMedia, FFmpeg       |
+| TrueHD   |    ✅    |    -     | FFmpeg                  |
+
+TrueHD can also be passed through to an HDMI receiver undecoded: `createSpdifPacker()`
+(`openmedia/spdif.hpp`) wraps its access units into IEC 61937 MAT bursts.
 
 ### Video Codecs
 

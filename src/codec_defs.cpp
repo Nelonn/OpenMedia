@@ -45,6 +45,8 @@ auto getCodecMeta(OMCodecId codec_id) -> CodecMeta {
     case OM_CODEC_AC3: return {"AC-3", "Dolby Digital", OM_MEDIA_AUDIO};
     case OM_CODEC_EAC3:
       return {"E-AC-3", "Dolby Digital Plus", OM_MEDIA_AUDIO};
+    case OM_CODEC_TRUEHD:
+      return {"TrueHD", "Dolby TrueHD", OM_MEDIA_AUDIO};
     case OM_CODEC_LC3:
       return {"LC3", "Low Complexity Communication Codec", OM_MEDIA_AUDIO};
     case OM_CODEC_SBC:
@@ -193,6 +195,10 @@ auto profileToString(OMCodecId codec, OMProfile profile) -> std::string_view {
         case OM_PROFILE_DTS_EXPRESS: return "DTS Express";
         default: break;
       }
+      break;
+
+    case OM_CODEC_TRUEHD:
+      if (profile == OM_PROFILE_TRUEHD_ATMOS) return "Atmos";
       break;
 
     default: break;

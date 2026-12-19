@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <numeric>
 #include <annexb.hpp>
+#include <audio/truehd/truehd.hpp>
 #include <bmff_fragment.hpp>
 #include <nal_config.hpp>
 #include <cstdint>
@@ -1163,6 +1164,22 @@ inline void parseDec3(std::span<const uint8_t> body, BMFFTrack& track) {
   if (sample_rate) track.track.format.audio.sample_rate = sample_rate;
   if (channels) track.track.format.audio.channels = channels;
   if (data_rate) track.track.bitrate = data_rate * 1000u;
+}
+
+// Dolby TrueHD in ISOBMFF: format_info(32) peak_data_rate(15) reserved. The `mlpa` entry
+// writes its rate as a plain 32-bit integer rather than 16.16, so this box is what holds it.
+inline void parseDmlp(std::span<const uint8_t> body, BMFFTrack& track) {
+  if (body.size() < 6) return;
+  const auto info = truehd::describeFormatInfo(load_u32_be(body.data()));
+  if (!info) return;
+  auto& audio = track.track.format.audio;
+  audio.sample_rate = info->sample_rate;
+  if (info->channels) audio.channels = info->channels;
+  const uint32_t peak = static_cast<uint32_t>(load_u16_be(body.data() + 4)) >> 1;
+  if (peak) {
+    track.track.bitrate =
+        static_cast<uint32_t>(((static_cast<uint64_t>(peak) * info->sample_rate) + 8) >> 4);
+  }
 }
 
 // The ChannelLayout mask needs the extension substream's asset tables to decode, so the
@@ -3544,6 +3561,7 @@ private:
       case ATOM('d', 'O', 'p', 's'): parseDops(body, track); break;
       case ATOM('d', 'a', 'c', '3'): parseDac3(body, track); break;
       case ATOM('d', 'e', 'c', '3'): parseDec3(body, track); break;
+      case ATOM('d', 'm', 'l', 'p'): parseDmlp(body, track); break;
       case ATOM('d', 'd', 't', 's'): parseDdts(body, track); break;
 
       case ATOM('e', 's', 'd', 's'):
@@ -3906,6 +3924,9 @@ private:
     }
     if (fmt == ATOM('e', 'c', '-', '3')) {
       return audio(OM_CODEC_EAC3, SampleEntryKind::OtherAudio, true);
+    }
+    if (fmt == ATOM('m', 'l', 'p', 'a')) {
+      return audio(OM_CODEC_TRUEHD, SampleEntryKind::OtherAudio, true);
     }
     if (fmt == ATOM('a', 'c', '-', '4')) {
       // dac4 describes AC-4 presentations rather than a fixed channel layout,
