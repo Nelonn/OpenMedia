@@ -476,6 +476,7 @@ auto parseMedia(std::span<const uint8_t> document, std::string_view playlist_url
   double duration = 0;
   bool have_duration = false;
   bool discontinuity = false;
+  uint64_t discontinuities = 0; // tags seen since the first segment
   bool gap = false;
   int64_t program_date_time_ms = -1;
   bool have_sequence_start = false;
@@ -500,6 +501,9 @@ auto parseMedia(std::span<const uint8_t> document, std::string_view playlist_url
       segment.init_range = init_range;
       segment.key = key;
       segment.sequence = playlist.media_sequence + playlist.segments.size();
+      // The first segment's number is the tag's, whether or not a discontinuity precedes it.
+      if (discontinuity && !playlist.segments.empty()) ++discontinuities;
+      segment.discontinuity_sequence = playlist.discontinuity_sequence + discontinuities;
 
       if (have_range) {
         if (segment.url != range_url) {
@@ -544,6 +548,8 @@ auto parseMedia(std::span<const uint8_t> document, std::string_view playlist_url
       gap = true;
     } else if (name == "#EXT-X-TARGETDURATION") {
       playlist.target_duration = toDouble(value);
+    } else if (name == "#EXT-X-DISCONTINUITY-SEQUENCE") {
+      if (playlist.segments.empty()) playlist.discontinuity_sequence = toUInt(value);
     } else if (name == "#EXT-X-MEDIA-SEQUENCE") {
       // Only meaningful before the first segment: moving it later would make the
       // sequence numbers already handed out wrong.

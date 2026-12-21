@@ -106,6 +106,7 @@ public:
     out.gap = segment.gap;
     // The clock before a playlist's first segment is whatever the last read left behind.
     out.discontinuity = segment.discontinuity || at == 0;
+    out.discontinuity_sequence = segment.discontinuity_sequence;
     out.program_date_time_ms = segment.program_date_time_ms;
     out.encryption = keys_[at];
     return out;
@@ -118,8 +119,12 @@ public:
   }
 
   auto initAt(uint64_t ordinal) const -> std::optional<SegmentRequest> override {
-    if (ordinal >= playlist_->segments.size()) return initSegment();
-    return initOf(playlist_->segments[static_cast<size_t>(ordinal)]);
+    // Past the end, what was last in force: the first segment's would be a download of
+    // an initialization section nothing is going to use.
+    if (playlist_->segments.empty()) return std::nullopt;
+    const size_t at = std::min<size_t>(static_cast<size_t>(std::min<uint64_t>(ordinal, SIZE_MAX)),
+                                       playlist_->segments.size() - 1);
+    return initOf(playlist_->segments[at]);
   }
 
   auto ordinalForTime(int64_t media_time) const -> uint64_t override {
@@ -433,6 +438,7 @@ private:
     source.live = index.isLive();
     source.start_offset_ns = index.startOffsetNs();
     source.target_duration_ns = index.targetDurationNs();
+    source.shared_clock = true;
   }
 
   auto sourceFromLoneMedia() const -> SegmentSource {

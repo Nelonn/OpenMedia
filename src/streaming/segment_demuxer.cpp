@@ -61,6 +61,25 @@ auto percentDecode(std::string_view text) -> std::string {
   return out;
 }
 
+// Whether `bytes` can be the first of a segment or an initialization section: a transport
+// stream packet, packed audio, or an ISO BMFF box. Too little to tell counts as yes.
+auto looksLikeSegmentStart(std::span<const uint8_t> bytes) -> bool {
+  constexpr size_t TS_PACKET = 188;
+  if (bytes.size() < 8) return true;
+  if (bytes[0] == 0x47) return bytes.size() < TS_PACKET || looksLikeMpegTs(bytes);
+  if (bytes[0] == 'I' && bytes[1] == 'D' && bytes[2] == '3') return true; // HLS packed audio
+  if (looksLikeAdts(bytes)) return true;
+
+  const uint32_t size = (static_cast<uint32_t>(bytes[0]) << 24) |
+                        (static_cast<uint32_t>(bytes[1]) << 16) |
+                        (static_cast<uint32_t>(bytes[2]) << 8) | bytes[3];
+  if (size > 1 && size < 8) return false; // 1 announces a 64-bit size; 0 runs to the end
+  static constexpr std::array<std::string_view, 12> FIRST_BOXES = {
+      "ftyp", "styp", "moov", "moof", "sidx", "ssix", "emsg", "prft", "free", "skip", "uuid", "mdat"};
+  const std::string_view type(reinterpret_cast<const char*>(bytes.data() + 4), 4);
+  return std::ranges::find(FIRST_BOXES, type) != FIRST_BOXES.end();
+}
+
 auto urlToLocalPath(std::string_view url) -> std::string {
   std::string_view path = url;
   if (path.starts_with("file://")) {
@@ -104,7 +123,16 @@ class SegmentDemuxer final : public SegmentedDemuxer {
     int64_t last_read_ns = INT64_MIN;
 
     std::optional<std::vector<uint8_t>> init_inbox;
+    // Which initialization section `init_inbox` holds. A seek can move the stream to where
+    // another one is wanted, and bytes handed over for one are no answer for the other.
+    std::optional<SegmentRequest> init_inbox_request;
     bool init_complete = false;
+
+    void dropInit() {
+      init_inbox.reset();
+      init_inbox_request.reset();
+      init_complete = false;
+    }
 
     // Half a segment is worth holding: the reader reads what there is while the rest arrives.
     struct Held {
@@ -170,6 +198,10 @@ class SegmentDemuxer final : public SegmentedDemuxer {
   SegmentSource source_;
   StreamOptions options_;
   std::vector<Stream> streams_;
+  // Per discontinuity domain, for SegmentSource::shared_clock. Kept across seeks and switches:
+  // that is what keeps a segment read twice at the same timestamps. Nodes, not values, since
+  // readers hold on to the one their segment belongs to.
+  std::map<uint64_t, ClockAnchor> anchors_;
   std::vector<Track> tracks_;
   Dictionary metadata_;
   bool ready_ = false;
@@ -222,6 +254,7 @@ public:
 
   void close() override {
     streams_.clear();
+    anchors_.clear();
     tracks_.clear();
     metadata_ = Dictionary();
     source_ = SegmentSource();
@@ -246,9 +279,12 @@ public:
     // Initialization segments block everything behind them, so they come first in stream order.
     for (size_t i = 0; i < streams_.size(); ++i) {
       const Stream& stream = streams_[i];
-      if (stream.init_inbox) continue; // already in hand or still arriving
+      // Read to its end: nothing further will be decoded against anything.
+      if (stream.finished) continue;
       const auto request = initWantedBy(stream);
       if (!request) continue;
+      // Already in hand or still arriving.
+      if (stream.init_inbox && stream.init_inbox_request == request) continue;
       SegmentPlan plan;
       plan.request = *request;
       plan.track_index = firstTrackOf(i);
@@ -311,8 +347,10 @@ public:
       const auto init = initWantedBy(stream);
       if (!init || !(*init == request)) continue;
       is_init = true;
+      dropStaleInit(stream);
       if (stream.init_inbox && !stream.init_complete) return OM_COMMON_INVALID_ARGUMENT;
       stream.init_inbox = bytes;
+      stream.init_inbox_request = request;
       stream.init_complete = true;
     }
     if (is_init) {
@@ -349,8 +387,14 @@ public:
       const auto init = initWantedBy(stream);
       if (!init || !(*init == request)) continue;
       is_init = true;
+      dropStaleInit(stream);
       if (stream.init_complete) return OM_COMMON_INVALID_ARGUMENT;
-      if (!stream.init_inbox) stream.init_inbox.emplace();
+      if (!stream.init_inbox) {
+        // What a seek cut off carries on mid-section; a fresh delivery starts with a box.
+        if (!looksLikeSegmentStart(bytes)) continue;
+        stream.init_inbox.emplace();
+        stream.init_inbox_request = request;
+      }
       stream.init_inbox->insert(stream.init_inbox->end(), bytes.begin(), bytes.end());
       // Half an initialization segment is nothing to read: it is where the track
       // list comes from, and half a track list is not one.
@@ -369,7 +413,8 @@ public:
       const uint64_t ordinal = found->ordinal;
 
       // A cipher over the whole segment has no answer for part of one, so it accumulates here,
-      // before the streaming branch.
+      // before the streaming branch. Ciphertext says nothing about where in a segment it is,
+      // so an abandoned download's remainder cannot be told from a fresh one here.
       if (found->encrypted) {
         if (!fitsBudget(stream, bytes.size())) return OM_COMMON_OVERFLOW;
         stream.appendHeld(ordinal, bytes, last);
@@ -387,10 +432,14 @@ public:
         return OM_SUCCESS;
       }
 
-      if (const auto held = stream.inbox.find(ordinal);
-          held != stream.inbox.end() && held->second.complete) {
+      const auto held = stream.inbox.find(ordinal);
+      if (held != stream.inbox.end() && held->second.complete) {
         return OM_COMMON_INVALID_ARGUMENT; // delivered whole already
       }
+      // Nothing of it in hand, so this piece opens a delivery -- unless it is what a download
+      // abandoned by a seek or a switch carries on with, which is the middle of a segment.
+      // Taken for a fresh one it would be read with its head missing, and never asked for again.
+      if (held == stream.inbox.end() && !looksLikeSegmentStart(bytes)) return OM_SUCCESS;
       // Not reached yet, so the pieces accumulate; the reader picks up however
       // much has turned up once this track gets there.
       if (!fitsBudget(stream, bytes.size())) return OM_COMMON_OVERFLOW;
@@ -478,8 +527,7 @@ public:
     stream->alternative = chosen;
     stream->located.reset();
     stream->dropHeld();
-    stream->init_inbox.reset();
-    stream->init_complete = false;
+    stream->dropInit();
     stream->needs_init = true;
     stream->loaded_init.reset();
     stream->finished = false;
@@ -552,29 +600,17 @@ public:
     // packets could come after the picture they belong with.
     const int32_t reference = tracks_.empty() ? -1 : chooseReference();
     const Stream* reference_stream = reference >= 0 ? streamOfTrack(reference) : nullptr;
+    std::optional<uint64_t> reference_ordinal;
     int64_t others_ns = target_ns;
-    if (reference_stream && mode != SeekMode::NEXT_SYNC && mode != SeekMode::DONT_SYNC) {
+    if (reference_stream) {
       const SegmentIndex& index = reference_stream->index();
-      const auto span =
-          index.spanAt(index.ordinalForTime(nsToScale(target_ns, index.timescale())));
-      if (span) others_ns = std::min(target_ns, scaleToNs(span->time, index.timescale()));
+      reference_ordinal = index.ordinalForTime(nsToScale(target_ns, index.timescale()));
+      if (mode != SeekMode::NEXT_SYNC && mode != SeekMode::DONT_SYNC) {
+        const auto span = index.spanAt(*reference_ordinal);
+        if (span) others_ns = std::min(target_ns, scaleToNs(span->time, index.timescale()));
+      }
     }
-
-    for (Stream& stream : streams_) {
-      const SegmentIndex& index = stream.index();
-      const int64_t start_ns = &stream == reference_stream ? target_ns : others_ns;
-      stream.reader->flushSegments();
-      stream.finished = false;
-      // What was half-read belonged to where the reader was; the pieces still coming
-      // will match nothing and be dropped.
-      stream.streaming = false;
-      stream.pulling.reset();
-      stream.last_read_ns = INT64_MIN;
-      stream.sample_key_uri.clear();
-      stream.read_ordinal = index.ordinalForTime(nsToScale(start_ns, index.timescale()));
-      // A seek forward within what has been prefetched costs no download.
-      stream.keepHeldFrom(stream.read_ordinal);
-    }
+    positionStreams(reference_stream, reference_ordinal, others_ns);
 
     // A manifest addresses only segments, and a segment is often several GOPs long: starting
     // at its first sample put playback up to a whole segment early. Where inside it to start
@@ -587,10 +623,36 @@ public:
     landing_.target_ns = target_ns;
     landing_.mode = mode;
     if (reference >= 0) landing_.reference = reference;
+    landing_.reference_ordinal = reference_ordinal;
     return OM_SUCCESS;
   }
 
 private:
+  // Puts the reference stream at `reference_ordinal` and every other at the segment holding
+  // `others_ns`, with nothing of where they were left behind.
+  void positionStreams(const Stream* reference_stream, std::optional<uint64_t> reference_ordinal,
+                       int64_t others_ns) {
+    for (Stream& stream : streams_) {
+      const SegmentIndex& index = stream.index();
+      stream.reader->flushSegments();
+      stream.finished = false;
+      // What was half-read belonged to where the reader was. The pieces of it still coming
+      // carry on mid-segment, which appendSegmentChunk() recognises and drops.
+      stream.streaming = false;
+      stream.pulling.reset();
+      stream.last_read_ns = INT64_MIN;
+      stream.sample_key_uri.clear();
+      stream.read_ordinal = &stream == reference_stream && reference_ordinal
+                                ? *reference_ordinal
+                                : index.ordinalForTime(nsToScale(others_ns, index.timescale()));
+      // A seek forward within what has been prefetched costs no download.
+      stream.keepHeldFrom(stream.read_ordinal);
+      // An initialization section handed over for where the stream was is not the one
+      // in force where it is now.
+      dropStaleInit(stream);
+    }
+  }
+
   // A seek still finding, among the packets of the segment it landed in, the one to start
   // at. The packets themselves are in `held_`, in the order they will be handed out.
   struct Landing {
@@ -609,7 +671,60 @@ private:
     int64_t next_ns = 0;
     bool past = false;         // nothing still to come can be a better `prev`
     bool prev_closest = false; // nothing still to come is nearer the target than `prev`
+    // The segment the reference stream started from, when known at the seek, and how many
+    // times the landing has stepped back a segment to find a sync sample before the target.
+    std::optional<uint64_t> reference_ordinal;
+    int backoffs = 0;
   };
+
+  // A segment need not open with a sync sample (HLS without EXT-X-INDEPENDENT-SEGMENTS, DASH
+  // with startWithSAP 0), so the one before the target can be in an earlier segment. Stepping
+  // back is bounded: a stream with no sync samples at all must still land somewhere.
+  static constexpr int MAX_LANDING_BACKOFFS = 4;
+
+  auto wantsEarlierSync() const -> bool {
+    const Landing& l = landing_;
+    if (l.prev != SIZE_MAX || l.backoffs >= MAX_LANDING_BACKOFFS) return false;
+    switch (l.mode) {
+      case SeekMode::PREVIOUS_SYNC: return true;
+      // Unless the one after is exactly on the target, one before may well be nearer.
+      case SeekMode::CLOSEST_SYNC: return l.next == SIZE_MAX || l.next_ns != l.target_ns;
+      case SeekMode::NEXT_SYNC:
+      case SeekMode::DONT_SYNC: return false;
+    }
+    return false;
+  }
+
+  // Starts the landing over from the segment before the one the reference stream began in.
+  // False where there is none.
+  auto stepLandingBack() -> bool {
+    Landing& l = landing_;
+    const Stream* reference_stream = l.reference >= 0 ? streamOfTrack(l.reference) : nullptr;
+    if (!reference_stream) return false;
+    const SegmentIndex& index = reference_stream->index();
+    const uint64_t from = l.reference_ordinal
+                              ? *l.reference_ordinal
+                              : index.ordinalForTime(nsToScale(l.target_ns, index.timescale()));
+    if (from == 0) return false;
+
+    const uint64_t ordinal = from - 1;
+    const auto span = index.spanAt(ordinal);
+    const int64_t start_ns = span ? scaleToNs(span->time, index.timescale()) : l.target_ns;
+    positionStreams(reference_stream, ordinal, std::min(start_ns, l.target_ns));
+
+    held_.clear();
+    landed_pos_ = 0;
+    l.held_bytes = 0;
+    l.prev = SIZE_MAX;
+    l.prev_ns = INT64_MIN;
+    l.next = SIZE_MAX;
+    l.next_ns = 0;
+    l.past = false;
+    l.prev_closest = false;
+    l.reference_ordinal = ordinal;
+    ++l.backoffs;
+    return true;
+  }
 
   static auto toNs(int64_t value, Rational time_base) -> int64_t {
     if (time_base.den <= 0) return value;
@@ -731,14 +846,18 @@ private:
     if (l.reference == -2) l.reference = chooseReference();
 
     OMError stopped = OM_SUCCESS;
-    while (!landingDecided() && l.held_bytes < MAX_LANDING_BYTES) {
-      auto packet = readInterleaved();
-      if (packet.isErr()) {
-        stopped = std::move(packet).unwrapErr();
-        if (stopped == OM_IO_NOT_ENOUGH_DATA) return stopped;
-        break; // the end, or a failure: land on what there is
+    for (;;) {
+      while (!landingDecided() && l.held_bytes < MAX_LANDING_BYTES) {
+        auto packet = readInterleaved();
+        if (packet.isErr()) {
+          stopped = std::move(packet).unwrapErr();
+          if (stopped == OM_IO_NOT_ENOUGH_DATA) return stopped;
+          break; // the end, or a failure: land on what there is
+        }
+        observeLanding(std::move(packet).unwrap());
       }
-      observeLanding(std::move(packet).unwrap());
+      if (!wantsEarlierSync() || !stepLandingBack()) break;
+      stopped = OM_SUCCESS;
     }
 
     // The chosen sync sample for the reference track; its presentation time for the rest.
@@ -993,8 +1112,7 @@ private:
   auto openStreamed(Stream& stream, const Segment& segment, std::span<const uint8_t> arrived)
       -> OMError {
     const SegmentIndex& index = stream.index();
-    stream.reader->expectSegmentStart(scaleToNs(segment.time, index.timescale()),
-                                      segment.discontinuity);
+    stream.reader->expectSegmentStart(timingOf(segment, index));
     if (const OMError opened = stream.reader->beginSegment(); opened != OM_SUCCESS) {
       return opened;
     }
@@ -1037,6 +1155,16 @@ private:
     return OM_SUCCESS;
   }
 
+  // Where a segment sits, and the clock relation its discontinuity domain shares with every
+  // other track's segments in the same domain.
+  auto timingOf(const Segment& segment, const SegmentIndex& index) -> SegmentTiming {
+    SegmentTiming timing;
+    timing.start_ns = scaleToNs(segment.time, index.timescale());
+    timing.discontinuity = segment.discontinuity;
+    if (source_.shared_clock) timing.anchor = &anchors_[segment.discontinuity_sequence];
+    return timing;
+  }
+
   // --- Initialization sections -------------------------------------------------
 
   // What the next segment decodes against, which a playlist may replace part-way through.
@@ -1048,6 +1176,15 @@ private:
     return wanted;
   }
 
+  // Forgets an initialization section in hand that the stream no longer wants: a seek moved
+  // it to where another one is in force.
+  void dropStaleInit(Stream& stream) const {
+    if (!stream.init_inbox) return;
+    const auto wanted = initWantedBy(stream);
+    if (wanted && stream.init_inbox_request == wanted) return;
+    stream.dropInit();
+  }
+
   // A new reader every time: the new section may describe nothing like the old one.
   auto openInit(Stream& stream, const SegmentRequest& request, std::vector<uint8_t> bytes)
       -> OMError {
@@ -1057,8 +1194,7 @@ private:
 
     stream.reader = std::move(reader);
     stream.loaded_init = request;
-    stream.init_inbox.reset();
-    stream.init_complete = false;
+    stream.dropInit();
     stream.needs_init = false;
     return OM_SUCCESS;
   }
@@ -1066,6 +1202,7 @@ private:
   auto ensureInit(Stream& stream) -> OMError {
     if (!stream.needs_init) return OM_SUCCESS;
 
+    dropStaleInit(stream);
     if (const auto request = initWantedBy(stream)) {
       // Still arriving in pieces, and part of one describes nothing.
       if (stream.init_inbox && !stream.init_complete) return OM_IO_NOT_ENOUGH_DATA;
@@ -1191,8 +1328,7 @@ private:
       if (opened != OM_SUCCESS) return opened;
       if (!reportsSampleEncryption(*segment, *stream.reader)) return OM_FORMAT_ENCRYPTED;
 
-      stream.reader->expectSegmentStart(scaleToNs(segment->time, index.timescale()),
-                                        segment->discontinuity);
+      stream.reader->expectSegmentStart(timingOf(*segment, index));
       const OMError pushed = stream.reader->pushSegment(std::move(bytes));
       stream.sample_key_uri = segment->encryption ? segment->encryption->uri : std::string();
       ++stream.read_ordinal;
@@ -1431,8 +1567,7 @@ private:
       }
 
       if (!reportsSampleEncryption(*segment, *stream.reader)) return OM_FORMAT_ENCRYPTED;
-      stream.reader->expectSegmentStart(scaleToNs(segment->time, index.timescale()),
-                                        segment->discontinuity);
+      stream.reader->expectSegmentStart(timingOf(*segment, index));
       const OMError error = stream.reader->pushSegment(std::move(plain).unwrap());
       stream.sample_key_uri = segment->encryption ? segment->encryption->uri : std::string();
       ++stream.read_ordinal;
@@ -1446,6 +1581,7 @@ private:
 
   // Republishes tracks: the new section may state another picture size or parameter sets.
   auto ensureInitForNextSegment(Stream& stream) -> OMError {
+    dropStaleInit(stream);
     const auto request = initWantedBy(stream);
     if (!request) return OM_SUCCESS;
     if (stream.init_inbox && !stream.init_complete) return OM_IO_NOT_ENOUGH_DATA;

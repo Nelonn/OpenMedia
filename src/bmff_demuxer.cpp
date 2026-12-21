@@ -4277,6 +4277,25 @@ private:
 class FragmentReader final : public SegmentReader {
   BMFFDemuxer demuxer_;
 
+  // Where the segments' own clock is not the presentation's (HLS, whose `tfdt` is whatever the
+  // packager wrote and starts over at a discontinuity), the shift moving it onto the playlist's
+  // timeline, in nanoseconds. DASH timestamps already are the presentation's, and stay as read.
+  SegmentTiming timing_;
+  int64_t shift_ns_ = 0;
+  bool have_shift_ = false;
+  // A segment has begun whose shift is not settled yet: it is, by its earliest sample.
+  bool shift_pending_ = false;
+
+  // Before a single packet of the segment goes out, since they all move by the same amount.
+  void settleShift() {
+    if (!shift_pending_) return;
+    const int64_t first_ns = demuxer_.nextDecodeTimeNs();
+    if (first_ns == INT64_MAX) return; // no sample in hand yet
+    shift_ns_ = anchoredOffset(timing_, first_ns, 1'000'000'000, 0);
+    have_shift_ = true;
+    shift_pending_ = false;
+  }
+
 public:
   auto openInit(std::span<const uint8_t> init) -> OMError override {
     return demuxer_.openInit(init);
@@ -4285,29 +4304,71 @@ public:
   auto tracks() const -> const std::vector<Track>& override { return demuxer_.tracks(); }
   auto metadata() const -> const Dictionary& override { return demuxer_.metadata(); }
 
+  void expectSegmentStart(const SegmentTiming& timing) override {
+    timing_ = timing;
+    if (!timing.anchor) {
+      shift_ns_ = 0;
+      have_shift_ = false;
+      shift_pending_ = false;
+      return;
+    }
+    // Within a domain the media clock runs on, and linear reading keeps what it learned.
+    if (timing.discontinuity) have_shift_ = false;
+    shift_pending_ = !have_shift_;
+  }
+
   auto pushSegment(std::vector<uint8_t> segment) -> OMError override {
-    return demuxer_.pushSegment(std::move(segment));
+    const OMError error = demuxer_.pushSegment(std::move(segment));
+    settleShift();
+    return error;
   }
 
   auto beginSegment() -> OMError override { return demuxer_.beginSegment(); }
 
   auto feedSegment(std::span<const uint8_t> bytes) -> OMError override {
-    return demuxer_.feedSegment(bytes);
+    const OMError error = demuxer_.feedSegment(bytes);
+    settleShift();
+    return error;
   }
 
-  auto endSegment() -> OMError override { return demuxer_.endSegment(); }
+  auto endSegment() -> OMError override {
+    const OMError error = demuxer_.endSegment();
+    settleShift();
+    return error;
+  }
+
   auto segmentOpen() const -> bool override { return demuxer_.segmentOpen(); }
 
   auto needsSegment() const -> bool override { return demuxer_.needsSegment(); }
-  auto readPacket() -> Result<Packet, OMError> override { return demuxer_.readPacket(); }
-  auto nextDecodeTimeNs() const -> int64_t override { return demuxer_.nextDecodeTimeNs(); }
+
+  auto readPacket() -> Result<Packet, OMError> override {
+    settleShift();
+    auto packet = demuxer_.readPacket();
+    if (packet.isErr() || shift_ns_ == 0) return packet;
+    Packet value = std::move(packet).unwrap();
+    const int64_t shift = nsToScale(shift_ns_, timescaleOf(value.stream_index));
+    value.pts -= shift;
+    value.dts -= shift;
+    return Ok(std::move(value));
+  }
+
+  auto nextDecodeTimeNs() const -> int64_t override {
+    const int64_t next = demuxer_.nextDecodeTimeNs();
+    return next == INT64_MAX ? next : next - shift_ns_;
+  }
+
   auto remainingDurationNs() const -> int64_t override { return demuxer_.remainingDurationNs(); }
 
   auto timescaleOf(int32_t stream_index) const -> uint32_t override {
     return demuxer_.publicTimescale(stream_index);
   }
 
-  void flushSegments() override { demuxer_.flushSegments(); }
+  void flushSegments() override {
+    demuxer_.flushSegments();
+    // A seek lands wherever it lands; the presentation's anchor says how that relates.
+    have_shift_ = false;
+    shift_pending_ = false;
+  }
 };
 
 } // namespace

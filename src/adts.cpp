@@ -59,7 +59,7 @@ class AdtsReader final : public SegmentReader {
   Fifo<Packet> packets_;
   std::vector<uint8_t> carry_;
   bool segment_open_ = false;
-  int64_t expected_start_ns_ = 0;
+  SegmentTiming timing_;
   int64_t cursor_ = 0;
   bool clock_set_ = false;
   uint32_t sample_rate_ = 0;
@@ -74,11 +74,11 @@ public:
   }
   auto tracks() const -> const std::vector<Track>& override { return tracks_; }
   auto metadata() const -> const Dictionary& override { return metadata_; }
-  void expectSegmentStart(int64_t start_ns, bool discontinuity) override {
-    expected_start_ns_ = start_ns;
+  void expectSegmentStart(const SegmentTiming& timing) override {
+    timing_ = timing;
     // The anchor relates this stream's own timestamps to the playlist's timeline,
     // and across a declared discontinuity there is no relation left to keep.
-    if (discontinuity) anchor_timestamp_.reset();
+    if (timing.discontinuity) anchor_timestamp_.reset();
   }
 
   auto pushSegment(std::vector<uint8_t> bytes) -> OMError override {
@@ -155,13 +155,22 @@ public:
         tracks_.push_back(std::move(track));
       }
       if (!clock_set_) {
-        int64_t start_ns = expected_start_ns_;
+        int64_t start_ns = timing_.start_ns;
         if (segment_timestamp_) {
+          const auto stamp = static_cast<int64_t>(*segment_timestamp_);
           if (!anchor_timestamp_) {
+            // The transport stream clock the video of the same presentation runs on, so the
+            // presentation's relation to it is taken over rather than worked out afresh.
+            const int64_t offset =
+                anchoredOffset(timing_, stamp, 90000, static_cast<int64_t>(TIMESTAMP_MASK) + 1);
             anchor_timestamp_ = segment_timestamp_;
-            anchor_ns_ = expected_start_ns_;
+            anchor_ns_ = scaleToNs(stamp - offset, 90000);
           }
-          start_ns = anchor_ns_ + static_cast<int64_t>((*segment_timestamp_ - *anchor_timestamp_) & TIMESTAMP_MASK) * INT64_C(1'000'000'000) / 90000;
+          // Signed and nearest: a seek back lands before the anchor as often as after it.
+          constexpr int64_t MODULUS = static_cast<int64_t>(TIMESTAMP_MASK) + 1;
+          int64_t ticks = static_cast<int64_t>((*segment_timestamp_ - *anchor_timestamp_) & TIMESTAMP_MASK);
+          if (ticks >= MODULUS / 2) ticks -= MODULUS;
+          start_ns = anchor_ns_ + scaleToNs(ticks, 90000);
         }
         cursor_ = nsToScale(start_ns, sample_rate_);
         clock_set_ = true;

@@ -214,8 +214,10 @@ public:
    * way or the other: mixing the two calls reports OM_COMMON_INVALID_ARGUMENT.
    *
    * seek() and selectRepresentation() abandon whatever was part-delivered, so a
-   * download still running across one of those is to be given up: its remaining
-   * pieces would read as a fresh delivery with its head missing.
+   * download still running across one of those is to be given up. Pieces of it that
+   * arrive anyway are told from a fresh delivery by not starting the way a segment
+   * does, and dropped -- except for a segment encrypted end to end, whose ciphertext
+   * says nothing about where in it a piece falls.
    *
    * OM_COMMON_OVERFLOW means what it does in appendSegment(), about this piece.
    */

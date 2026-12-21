@@ -56,6 +56,9 @@ struct MediaSegment {
   // Declared between segments, so it belongs to the one that follows: timestamps,
   // and possibly the encoding, start over here.
   bool discontinuity = false;
+  // Its discontinuity sequence number: renditions number theirs alike, so this is what
+  // says two segments of different playlists run on the same clock.
+  uint64_t discontinuity_sequence = 0;
 
   // `#EXT-X-GAP`: the segment is announced but not actually available.
   bool gap = false;
@@ -81,6 +84,7 @@ enum class PlaylistType : uint8_t {
 struct MediaPlaylist {
   double target_duration = 0; // the longest any segment may be, in seconds
   uint64_t media_sequence = 0;
+  uint64_t discontinuity_sequence = 0; // `#EXT-X-DISCONTINUITY-SEQUENCE`, the first segment's
   PlaylistType type = PlaylistType::Unspecified;
   bool endlist = false; // no more segments will ever be added
   bool has_start = false;

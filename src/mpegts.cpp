@@ -200,7 +200,7 @@ class MpegTsReader final : public SegmentReader {
 
   // The playlist's timeline against the stream's own clock, which started wherever
   // the encoder's stood -- so the offset between them is the playlist's to supply.
-  int64_t expected_start_ns_ = 0;
+  SegmentTiming timing_;
   int64_t base_ = 0;
   bool have_base_ = false;
   // Where the previous segment ended on the wire's clock, for telling drift from a
@@ -241,9 +241,9 @@ public:
     return true;
   }
 
-  void expectSegmentStart(int64_t start_ns, bool discontinuity) override {
-    expected_start_ns_ = start_ns;
-    if (discontinuity) have_base_ = false;
+  void expectSegmentStart(const SegmentTiming& timing) override {
+    timing_ = timing;
+    if (timing.discontinuity) have_base_ = false;
   }
 
   auto pushSegment(std::vector<uint8_t> segment) -> OMError override {
@@ -321,7 +321,8 @@ public:
     segment_open_ = false;
     carry_.clear();
     // What was half-assembled belonged to a position this reader has left, and the
-    // clock at the new one is whatever the next segment's expectSegmentStart() says.
+    // clock at the new one is what the presentation's anchor for its domain, or else the
+    // next segment's own start, says.
     for (ElementaryStream& stream : streams_) {
       stream.continuity = -1;
       stream.audio_cursor = -1;
@@ -981,7 +982,9 @@ private:
 
     // Anchored on the earliest DTS rather than PTS so nothing comes out negative. With B-frames
     // the first picture appears a reorder delay late, constantly, so it does not accumulate.
-    base_ = first_raw - nsToScale(expected_start_ns_, TS_TIMESCALE);
+    // Where the presentation already relates this clock to its timeline -- an earlier segment
+    // of the domain, or another rendition -- that relation is kept rather than rebuilt here.
+    base_ = anchoredOffset(timing_, first_raw, TS_TIMESCALE, TS_TIMESTAMP_MODULUS);
     have_base_ = true;
   }
 

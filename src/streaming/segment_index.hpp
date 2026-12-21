@@ -27,6 +27,10 @@ struct Segment {
   // Timestamps, and possibly the encoding itself, start over at this segment.
   // Whatever the reader had worked out about the clock does not carry across it.
   bool discontinuity = false;
+  // Which run of continuous timestamps it belongs to. Segments sharing one share a
+  // clock, across renditions too, so how that clock maps onto the presentation is
+  // learned once for all of them.
+  uint64_t discontinuity_sequence = 0;
 
   // Wall-clock time of the first sample, milliseconds since the Unix epoch; -1
   // where nothing dates it.
@@ -64,7 +68,7 @@ public:
     return Span {segment->time, segment->duration};
   }
 
-  // Segment::init of that segment, or initSegment() past the end.
+  // Segment::init of that segment; past the end, the one the last segment used.
   virtual auto initAt(uint64_t ordinal) const -> std::optional<SegmentRequest> {
     const auto segment = segmentAt(ordinal);
     return segment ? segment->init : initSegment();
@@ -111,6 +115,10 @@ struct SegmentSource {
   int64_t start_offset_ns = 0;
   // How long a live playlist stays current (`#EXT-X-TARGETDURATION`). 0 when nothing says.
   int64_t target_duration_ns = 0;
+  // Whether segments' own timestamps are moved onto the timeline the index describes, one
+  // relation per discontinuity domain shared by every track. HLS: its playlist counts time
+  // in durations, while its media carries whatever clock the encoder ran.
+  bool shared_clock = false;
 };
 
 } // namespace openmedia

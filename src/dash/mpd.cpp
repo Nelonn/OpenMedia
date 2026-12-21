@@ -441,7 +441,8 @@ void readMediaAttrs(const xml::Node& node, MediaAttrs& attrs) {
 // the parse descends.
 struct SegmentCtx {
   uint32_t timescale = 0;
-  uint64_t start_number = 0;
+  // Unset rather than 0, which is a number a manifest may start from.
+  std::optional<uint64_t> start_number;
   uint64_t duration = 0;
   int64_t presentation_time_offset = 0;
 
@@ -599,7 +600,7 @@ auto buildRepresentation(const xml::Node& node, const MediaAttrs& inherited_attr
   rep.channels = attrs.channels;
 
   rep.timescale = ctx.timescale != 0 ? ctx.timescale : 1;
-  rep.start_number = ctx.start_number != 0 ? ctx.start_number : 1;
+  rep.start_number = ctx.start_number.value_or(1);
   rep.segment_duration = ctx.duration;
   rep.presentation_time_offset = ctx.presentation_time_offset;
   rep.timeline = ctx.timeline;
