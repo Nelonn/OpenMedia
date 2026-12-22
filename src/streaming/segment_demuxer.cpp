@@ -336,7 +336,7 @@ public:
     return plans;
   }
 
-  auto appendSegment(const SegmentRequest& request, std::vector<uint8_t> bytes)
+  auto appendSegment(const SegmentRequest& request, std::vector<uint8_t>&& bytes)
       -> OMError override {
     if (bytes.empty()) return OM_COMMON_INVALID_ARGUMENT;
 
@@ -366,7 +366,7 @@ public:
       if (isPartlyDelivered(stream, ordinal)) return OM_COMMON_INVALID_ARGUMENT;
       // Full is not unwanted: dropping these silently would leave the caller
       // waiting forever for a segment it believes it delivered.
-      if (!fitsBudget(stream, bytes.size())) return OM_COMMON_OVERFLOW;
+      if (!admits(stream, ordinal, bytes.size())) return OM_COMMON_OVERFLOW;
       stream.hold(ordinal, std::move(bytes), /*complete=*/true);
       // These may be the bytes a stream with no initialization section was
       // waiting on to describe itself.
@@ -416,7 +416,7 @@ public:
       // before the streaming branch. Ciphertext says nothing about where in a segment it is,
       // so an abandoned download's remainder cannot be told from a fresh one here.
       if (found->encrypted) {
-        if (!fitsBudget(stream, bytes.size())) return OM_COMMON_OVERFLOW;
+        if (!admits(stream, ordinal, bytes.size())) return OM_COMMON_OVERFLOW;
         stream.appendHeld(ordinal, bytes, last);
         return OM_SUCCESS;
       }
@@ -442,7 +442,7 @@ public:
       if (held == stream.inbox.end() && !looksLikeSegmentStart(bytes)) return OM_SUCCESS;
       // Not reached yet, so the pieces accumulate; the reader picks up however
       // much has turned up once this track gets there.
-      if (!fitsBudget(stream, bytes.size())) return OM_COMMON_OVERFLOW;
+      if (!admits(stream, ordinal, bytes.size())) return OM_COMMON_OVERFLOW;
       stream.appendHeld(ordinal, bytes, last);
       if (stream.needs_init) settleInitsIfComplete();
       return OM_SUCCESS;
@@ -477,10 +477,22 @@ public:
     const Stream* stream = streamOfTrack(track_index);
     if (!stream) return -1;
 
+    // Only what can be read without anything more arriving: what the reader has, and the
+    // segments held in an unbroken run from where it is. A seek keeps what was prefetched
+    // beyond where it lands, and with the segment it landed on missing none of that can be
+    // read -- counted, it told a downloader throttling on this figure that the track was
+    // full while reading waited on a segment nobody was going to fetch.
     int64_t total = stream->reader->remainingDurationNs();
     const SegmentIndex& index = stream->index();
-    for (const auto& [ordinal, held] : stream->inbox) {
-      if (ordinal < stream->read_ordinal) continue;
+    // A segment being read piece by piece is the reader's already, and never in the inbox.
+    uint64_t ordinal = stream->read_ordinal + (stream->streaming ? 1 : 0);
+    for (auto held = stream->inbox.lower_bound(ordinal); held != stream->inbox.end();
+         ++held, ++ordinal) {
+      // Announced gaps are stepped over when read, so they break nothing.
+      for (; ordinal < held->first; ++ordinal) {
+        const auto missing = index.segmentAt(ordinal);
+        if (!missing || !missing->gap) return total;
+      }
       const auto span = index.spanAt(ordinal);
       if (!span) continue;
       total += scaleToNs(static_cast<int64_t>(span->duration), index.timescale());
@@ -1051,6 +1063,24 @@ private:
   auto fitsBudget(const Stream& stream, size_t more) const -> bool {
     return options_.max_buffered_bytes == 0 ||
            stream.buffered_bytes + more <= options_.max_buffered_bytes;
+  }
+
+  // Whether `more` bytes of segment `ordinal` are taken. The budget bounds what is held ahead
+  // of the read position, so it never applies to the segment that position is at: a seek back
+  // keeps what was prefetched beyond where it lands, and with the budget already spent on that
+  // the one segment reading waits for would be refused for ever -- nothing drains until it is
+  // in. Taking it costs one segment over the budget at most, since it is read out before the
+  // next one becomes the segment being waited for.
+  auto admits(const Stream& stream, uint64_t ordinal, size_t more) const -> bool {
+    if (fitsBudget(stream, more)) return true;
+    // Announced gaps are stepped over without being read, so the segment reading waits for is
+    // the first past any of those.
+    const SegmentIndex& index = stream.index();
+    for (uint64_t before = stream.read_ordinal; before < ordinal; ++before) {
+      const auto segment = index.segmentAt(before);
+      if (!segment || !segment->gap) return false;
+    }
+    return true;
   }
 
   auto streamOfTrack(int32_t track_index) const -> const Stream* {

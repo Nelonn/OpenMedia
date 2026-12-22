@@ -139,7 +139,8 @@ struct OPENMEDIA_ABI StreamOptions {
   uint32_t max_height = 0;
   bool with_subtitles = true;
   // Per track, in segments handed over and not yet read; a runaway downloader gets reported.
-  // Zero lifts the limit.
+  // Zero lifts the limit. The segment a track is reading next is taken regardless, so a track
+  // can hold one segment more than this.
   size_t max_buffered_bytes = 64u << 20;
   // Called on a buffer miss instead of reporting OM_IO_NOT_ENOUGH_DATA.
   FetchFn fetch;
@@ -191,10 +192,16 @@ public:
    * longer wanted -- seeked past, or switched away from -- is dropped, not an error.
    *
    * OM_COMMON_OVERFLOW means the track is already holding
-   * StreamOptions::max_buffered_bytes and this segment was not taken: keep it and
-   * offer it again once readPacket() has drained some of what is there.
+   * StreamOptions::max_buffered_bytes and this segment was not taken: `bytes` is
+   * left as it was, to be offered again once readPacket() has drained some of what
+   * is there. Never reported for the segment the track is reading next -- the
+   * first one upcomingSegments() names for it -- since nothing drains until that
+   * one is in.
+   *
+   * After any other answer `bytes` is the demuxer's or nobody's, and is not to be
+   * offered again.
    */
-  virtual auto appendSegment(const SegmentRequest& request, std::vector<uint8_t> bytes)
+  virtual auto appendSegment(const SegmentRequest& request, std::vector<uint8_t>&& bytes)
       -> OMError = 0;
 
   /** Hands over one piece of a segment, for a caller that has not got all of it:
@@ -224,8 +231,11 @@ public:
   virtual auto appendSegmentChunk(const SegmentRequest& request,
                                   std::span<const uint8_t> bytes, bool last) -> OMError = 0;
 
-  /** Media held for a track and not yet read out, in nanoseconds -- what a
-   * downloader throttles on. -1 for a track index that does not exist.
+  /** Media held for a track and readable as things stand, in nanoseconds -- what a
+   * downloader throttles on. Counts what is held in an unbroken run from where the
+   * track is being read: segments kept beyond one that is still missing, as a seek
+   * leaves them, are not ahead of anything until the missing one is in, and are
+   * left out. -1 for a track index that does not exist.
    */
   virtual auto bufferedDurationNs(int32_t track_index) const -> int64_t = 0;
 
