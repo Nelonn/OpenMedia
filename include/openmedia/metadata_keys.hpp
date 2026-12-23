@@ -57,6 +57,33 @@ constexpr Key SORT_ARTIST = "sort_artist";
 constexpr Key SORT_ALBUM = "sort_album";
 constexpr Key SORT_ALBUM_ARTIST = "sort_album_artist";
 
+// Loudness, as the file's tags state it. Strings, as written, since taggers do not agree on the
+// form: ReplayGain gains in dB ("-6.48 dB") and peaks as a fraction of full scale ("0.988547");
+// R128 gains as Opus files carry them, Q7.8 dB relative to -23 LUFS ("-1234"), on top of the
+// output gain in the Opus header, which the decoder applies itself
+constexpr Key REPLAYGAIN_TRACK_GAIN = "replaygain_track_gain";
+constexpr Key REPLAYGAIN_TRACK_PEAK = "replaygain_track_peak";
+constexpr Key REPLAYGAIN_ALBUM_GAIN = "replaygain_album_gain";
+constexpr Key REPLAYGAIN_ALBUM_PEAK = "replaygain_album_peak";
+constexpr Key R128_TRACK_GAIN = "r128_track_gain";
+constexpr Key R128_ALBUM_GAIN = "r128_album_gain";
+// string - iTunes gapless information, as written: " 00000000 00000840 0000037C 0000000000A5A6C4 ..."
+// -- a reserved word, then the priming, the padding and the frames between, in hexadecimal
+constexpr Key ITUNSMPB = "itunsmpb";
+
+// Gapless playback, on an audio track, where the container itself says it.
+// int32 - Frames the decoder puts out ahead of the sound proper -- an encoder's priming, the
+// decoder's own delay, Opus's pre-skip -- at the rate the decoder puts out, which for Opus is
+// 48 kHz whatever the track's sample_rate says the input was. The timestamps count them:
+// the first packet is stamped start_time, the sound proper begins this many frames later and
+// belongs at start_time, so a player moves the track back by them and drops what then falls
+// before start_time. Not set where the container's timestamps already put the priming before the
+// sound proper -- an MP4 edit list does, stamping it before zero.
+constexpr Key ENCODER_DELAY = "encoder_delay";
+// int32 - Frames at the end of the decoded sound past the sound proper, at the same rate. The
+// track's duration counts them.
+constexpr Key ENCODER_PADDING = "encoder_padding";
+
 // binary - Cover artwork, in whatever format the file stored it
 constexpr Key COVER_ART = "cover_art";
 // string - Media type of COVER_ART, e.g. "image/jpeg"

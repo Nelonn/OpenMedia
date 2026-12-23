@@ -23,6 +23,7 @@
 #include <util/demuxer_base.hpp>
 #include <util/id3_genres.hpp>
 #include <util/io_util.hpp>
+#include <util/loudness_tags.hpp>
 #include <vector>
 
 namespace openmedia {
@@ -2743,6 +2744,7 @@ private:
       t.track.start_time = min_pts;
       t.track.duration = (max_pts_end > min_pts) ? (max_pts_end - min_pts) : t.track_duration;
       t.track.nb_frames = static_cast<int64_t>(t.samples.size());
+      setEditListPadding(t, max_pts_end);
       tracks_.push_back(t.track);
     }
 
@@ -2750,6 +2752,21 @@ private:
       att.index = static_cast<int32_t>(tracks_.size());
       tracks_.push_back(att);
     }
+  }
+
+  // An audio track's edit list says where its sound proper starts and how long it lasts: the
+  // start is applied to the timestamps already, which stamp the priming before zero, and the
+  // samples left past the end are the encoder's padding. Only a single edit at normal speed is
+  // read that way; anything else is an edit of the content rather than of the encoding.
+  void setEditListPadding(BMFFTrack& t, int64_t max_pts_end) const {
+    if (t.track.format.type != OM_MEDIA_AUDIO || t.elst_entries.size() != 1) return;
+    const ELSTEntry& edit = t.elst_entries.front();
+    if (edit.media_time < 0 || edit.media_rate != 1 || edit.segment_duration <= 0) return;
+    const int64_t end = rescaleTime(edit.segment_duration, movie_timescale_, t.timescale);
+    const uint32_t rate = t.track.format.audio.sample_rate;
+    if (end <= 0 || max_pts_end <= end || rate == 0 || t.timescale == 0) return;
+    const int64_t padding = rescaleTime(max_pts_end - end, t.timescale, rate);
+    if (padding > 0 && padding <= INT32_MAX) t.track.metadata.setInt32(ENCODER_PADDING, static_cast<int32_t>(padding));
   }
 
   // By timestamp, not file offset: a file may store 1500 video samples before its first audio
@@ -4029,6 +4046,9 @@ private:
     const std::span<const uint8_t> body = readBoxBody(pos, static_cast<size_t>(size), body_storage);
     if (fatal_ || body.empty()) return;
 
+    // A freeform `----` item names itself: `mean` (whose namespace -- com.apple.iTunes for
+    // everything read here), `name`, then `data`.
+    std::string_view freeform_name;
     ByteReader r(body);
     while (r.remaining() >= 8) {
       const uint32_t box_size = r.u32be();
@@ -4039,10 +4059,28 @@ private:
       if (box_size < 8 || box_size - 8 > r.remaining()) return;
       const auto payload = r.bytes(box_size - 8);
 
-      if (box_type == ATOM('d', 'a', 't', 'a')) {
+      if (atom == ATOM('-', '-', '-', '-')) {
+        // `name` is a full box: version and flags, then the name in UTF-8.
+        if (box_type == ATOM('n', 'a', 'm', 'e') && payload.size() > 4) {
+          freeform_name = std::string_view(reinterpret_cast<const char*>(payload.data() + 4), payload.size() - 4);
+        } else if (box_type == ATOM('d', 'a', 't', 'a')) {
+          applyFreeformItem(freeform_name, payload);
+        }
+      } else if (box_type == ATOM('d', 'a', 't', 'a')) {
         applyMetadataItem(atom, payload);
       }
     }
+  }
+
+  // Only the names a player levels and trims by; the vocabulary has no key for the rest.
+  void applyFreeformItem(std::string_view name, std::span<const uint8_t> data_box) {
+    constexpr size_t DATA_HEADER_SIZE = 8;
+    const Key* key = loudnessKeyForTagName(name);
+    if (!key || data_box.size() <= DATA_HEADER_SIZE) return;
+    std::string_view value(reinterpret_cast<const char*>(data_box.data() + DATA_HEADER_SIZE),
+                           data_box.size() - DATA_HEADER_SIZE);
+    while (!value.empty() && value.back() == '\0') value.remove_suffix(1);
+    if (!value.empty()) targetMetadata().setString(*key, value);
   }
 
   // `data` box body: version(8), well-known type(24), locale(32), then value.

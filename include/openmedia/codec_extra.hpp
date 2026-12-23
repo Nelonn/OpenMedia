@@ -13,6 +13,19 @@ constexpr Key CODEC_DEC_LOW_DELAY = "low_delay";
 // bool - Apply film grain synthesis on output frames (default true)
 constexpr Key CODEC_DEC_APPLY_FILM_GRAIN = "apply_film_grain";
 
+// Image decoders
+// int32 - Smallest picture, in pixels, the caller needs (e.g. a thumbnail
+// box). A decoder that can decode at reduced size picks the smallest one still
+// at least this wide and at least this high; it never upscales, so an image
+// smaller than asked comes out whole. Absent or 0 places no constraint on that
+// axis; with both absent the picture is decoded at full size (default). The
+// frame's Picture then carries the reduced width/height, which differ from the
+// track's. Sizes are of the stored image, before any EXIF orientation.
+// JPEG: libjpeg DCT scaling to 1/2, 1/4 or 1/8, which also skips most of the
+// IDCT work. Other decoders ignore the hint.
+constexpr Key IMAGE_DEC_MIN_WIDTH = "image.min_width";
+constexpr Key IMAGE_DEC_MIN_HEIGHT = "image.min_height";
+
 // Video encoders
 // int32 - Speed/quality trade-off as a 1-7 scale: 1 is the fastest, 7 spends
 // the most on the picture for the same bitrate, 4 is the middle. Absent leaves

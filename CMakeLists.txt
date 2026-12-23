@@ -336,11 +336,13 @@ endif ()
 if (OPENMEDIA_ALAC AND NOT APPLE)
     target_link_libraries(OpenMedia PRIVATE alac::alac)
     target_sources(OpenMedia PRIVATE src/audio/alac.cpp)
+    target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_ALAC)
 endif ()
 
 if (OPENMEDIA_OGG)
     target_link_libraries(OpenMedia PRIVATE Ogg::ogg)
     target_sources(OpenMedia PRIVATE src/audio/ogg.cpp)
+    target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_OGG)
 endif ()
 
 if (OPENMEDIA_EXR)
@@ -351,6 +353,7 @@ if (OPENMEDIA_FLAC)
     target_link_libraries(OpenMedia PRIVATE FLAC::FLAC)
     target_sources(OpenMedia PRIVATE src/audio/flac_codec.cpp)
     target_sources(OpenMedia PRIVATE src/audio/flac_format.cpp)
+    target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_FLAC)
 endif ()
 
 if (OPENMEDIA_OPUS AND NOT (WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "ARM|arm" AND CMAKE_C_COMPILER_ID STREQUAL "Clang")) # TODO: fix opus
@@ -374,6 +377,7 @@ endif ()
 if (OPENMEDIA_VORBIS)
     target_link_libraries(OpenMedia PRIVATE Vorbis::vorbis Vorbis::vorbisenc Vorbis::vorbisfile)
     target_sources(OpenMedia PRIVATE src/audio/vorbis.cpp)
+    target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_VORBIS)
 endif ()
 
 if (OPENMEDIA_WEBP)
@@ -439,15 +443,18 @@ endif ()
 
 if (OPENMEDIA_WAV)
     target_sources(OpenMedia PRIVATE src/audio/wav.cpp)
+    target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_WAV)
 endif ()
 
 if (OPENMEDIA_MP3 AND NOT APPLE)
     target_sources(OpenMedia PRIVATE src/audio/mp3_decoder.cpp)
     target_sources(OpenMedia PRIVATE src/audio/mp3_demuxer.cpp)
+    target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_MP3)
 endif ()
 
 if (OPENMEDIA_MP3 AND APPLE)
     target_sources(OpenMedia PRIVATE src/audio/mp3_demuxer.cpp)
+    target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_MP3)
 endif ()
 
 if (OPENMEDIA_DAV1D)

@@ -6,3 +6,11 @@ add_test(NAME vaapi_h265_bottom_edge
          COMMAND vaapi_h265_bottom_edge ${CMAKE_CURRENT_SOURCE_DIR}/data/h265_320x184_scroll.mkv)
 # Needs a VA-API device and FFmpeg's HEVC decoder to compare with.
 set_tests_properties(vaapi_h265_bottom_edge PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(audio_tags_gapless audio_tags_gapless.cpp)
+target_link_libraries(audio_tags_gapless PRIVATE OpenMedia::OpenMedia)
+add_test(NAME audio_tags_gapless COMMAND audio_tags_gapless ${CMAKE_CURRENT_SOURCE_DIR}/data)
+
+add_executable(image_decoders image_decoders.cpp)
+target_link_libraries(image_decoders PRIVATE OpenMedia::OpenMedia)
+add_test(NAME image_decoders COMMAND image_decoders ${CMAKE_CURRENT_SOURCE_DIR}/data)

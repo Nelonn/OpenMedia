@@ -10,6 +10,7 @@
 #include <string_view>
 #include <util/byte_reader.hpp>
 #include <util/id3_parser.hpp>
+#include <util/loudness_tags.hpp>
 #include <vector>
 
 namespace openmedia {
@@ -145,6 +146,8 @@ inline void parseVorbisComment(std::span<const uint8_t> data, Dictionary& metada
       if (!pic_bytes.empty()) {
         parseFlacPictureBlock(pic_bytes, metadata);
       }
+    } else if (const Key* key = loudnessKeyForTagName(name)) {
+      metadata.setString(*key, value);
     }
   }
 }

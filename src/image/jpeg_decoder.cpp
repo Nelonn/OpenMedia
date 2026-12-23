@@ -1,7 +1,9 @@
+#include <algorithm>
 #include <cstdio>
 #include <jpeglib.h>
 #include <setjmp.h>
 #include <codecs.hpp>
+#include <openmedia/codec_extra.hpp>
 #include <openmedia/log.hpp>
 #include <openmedia/video.hpp>
 #include <vector>
@@ -31,6 +33,8 @@ class JPEGDecoder final : public Decoder {
   bool initialized_ = false;
   uint32_t width_ = 0;
   uint32_t height_ = 0;
+  uint32_t min_width_ = 0;  // IMAGE_DEC_MIN_WIDTH
+  uint32_t min_height_ = 0; // IMAGE_DEC_MIN_HEIGHT
 
   // Puts the decompressor back into its start state from wherever the previous
   // packet left it, including from inside an error.
@@ -63,6 +67,8 @@ public:
     initialized_ = true;
     width_ = options.format.video.width;
     height_ = options.format.video.height;
+    min_width_ = static_cast<uint32_t>(std::max(0, options.extra.getInt32(IMAGE_DEC_MIN_WIDTH, 0)));
+    min_height_ = static_cast<uint32_t>(std::max(0, options.extra.getInt32(IMAGE_DEC_MIN_HEIGHT, 0)));
     return OM_SUCCESS;
   }
 
@@ -100,6 +106,19 @@ public:
     // libjpeg-turbo writes RGBA directly, so no intermediate row buffer or
     // channel expansion is needed; it fills alpha with 0xFF itself.
     cinfo_.out_color_space = JCS_EXT_RGBA;
+
+    // DCT scaling: the smallest of 1/8, 1/4, 1/2 that still covers what the
+    // caller asked for, full size when nothing was asked.
+    cinfo_.scale_num = 1;
+    cinfo_.scale_denom = 1;
+    if (min_width_ != 0 || min_height_ != 0) {
+      for (unsigned int denom : {8u, 4u, 2u}) {
+        cinfo_.scale_denom = denom;
+        jpeg_calc_output_dimensions(&cinfo_);
+        if (cinfo_.output_width >= min_width_ && cinfo_.output_height >= min_height_) break;
+        cinfo_.scale_denom = 1;
+      }
+    }
 
     if (jpeg_start_decompress(&cinfo_) != TRUE) {
       return Err(OM_CODEC_DECODE_FAILED);

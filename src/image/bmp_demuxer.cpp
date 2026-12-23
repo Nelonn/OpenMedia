@@ -61,15 +61,18 @@ public:
     compression_ = dib_header[16] | (dib_header[17] << 8) |
                    (dib_header[18] << 16) | (dib_header[19] << 24);
 
-    width_ = static_cast<uint32_t>(std::abs(width_signed));
-    height_ = static_cast<uint32_t>(std::abs(height_signed));
+    if (width_signed <= 0 || height_signed == 0 || height_signed == INT32_MIN || planes != 1) {
+      return OM_FORMAT_PARSE_FAILED;
+    }
+    width_ = static_cast<uint32_t>(width_signed);
+    height_ = static_cast<uint32_t>(std::abs(height_signed)); // negative = top-down rows
 
-    if (width_ == 0 || height_ == 0 || planes != 1) {
+    if (width_ == 0 || height_ == 0) {
       return OM_FORMAT_PARSE_FAILED;
     }
 
-    // Check compression (only support uncompressed and RLE8/RLE4)
-    if (compression_ != 0 && compression_ != 1 && compression_ != 2) {
+    // Uncompressed, RLE8/RLE4 and (alpha) bitfields
+    if (compression_ != 0 && compression_ != 1 && compression_ != 2 && compression_ != 3 && compression_ != 6) {
       return OM_FORMAT_PARSE_FAILED;
     }
 

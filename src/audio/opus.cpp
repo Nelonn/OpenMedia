@@ -85,6 +85,12 @@ public:
     if (error != OPUS_OK || !decode_fn_) {
       return OM_CODEC_OPEN_FAILED;
     }
+    // The header's output gain, Q7.8 dB, which RFC 7845 has every player apply: a file is levelled
+    // by rewriting this and not the sound, and the R128 tags are relative to it. A reset keeps it.
+    const auto output_gain = static_cast<int16_t>(payload.data()[16] | (payload.data()[17] << 8));
+    if (output_gain != 0 && ctl_fn_(raw_ptr_, OPUS_SET_GAIN(output_gain)) != OPUS_OK) {
+      return OM_CODEC_INVALID_PARAMS;
+    }
     return OM_SUCCESS;
   }
 

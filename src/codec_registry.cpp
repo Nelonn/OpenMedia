@@ -100,7 +100,7 @@ void registerBuiltInCodecs(CodecRegistry* registry) noexcept {
   registry->registerCodec(&CODEC_PCM_F64LE);
 #if defined(__APPLE__)
   registry->registerCodec(&CODEC_AUDIO_TOOLBOX_ALAC);
-#else
+#elif defined(OPENMEDIA_ALAC)
   registry->registerCodec(&CODEC_ALAC);
 #endif
 #if defined(OPENMEDIA_FDK_AAC)
@@ -108,11 +108,15 @@ void registerBuiltInCodecs(CodecRegistry* registry) noexcept {
 #endif
 #if defined(__APPLE__)
   registry->registerCodec(&CODEC_AUDIO_TOOLBOX_MP3);
-#else
+#elif defined(OPENMEDIA_MP3)
   registry->registerCodec(&CODEC_MP3);
 #endif
+#if defined(OPENMEDIA_FLAC)
   registry->registerCodec(&CODEC_FLAC);
+#endif
+#if defined(OPENMEDIA_VORBIS)
   registry->registerCodec(&CODEC_VORBIS);
+#endif
 #if defined(OPENMEDIA_OPUS)
   registry->registerCodec(&CODEC_OPUS);
 #endif

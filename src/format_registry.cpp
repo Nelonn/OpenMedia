@@ -89,10 +89,18 @@ void registerBuiltInFormats(FormatRegistry* registry) noexcept {
 #endif
 
   // Audio formats
+#if defined(OPENMEDIA_MP3)
   registry->registerFormat(&FORMAT_MP3);
+#endif
+#if defined(OPENMEDIA_WAV)
   registry->registerFormat(&FORMAT_WAV);
+#endif
+#if defined(OPENMEDIA_FLAC)
   registry->registerFormat(&FORMAT_FLAC);
+#endif
+#if defined(OPENMEDIA_OGG)
   registry->registerFormat(&FORMAT_OGG);
+#endif
   registry->registerFormat(&FORMAT_TRUEHD);
 
   // Image formats

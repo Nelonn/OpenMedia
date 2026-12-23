@@ -320,6 +320,8 @@ class OggDemuxer final : public BaseDemuxer {
     // Granule positions to rewind past a seek target so that the decoder has
     // converged by the time it reaches it.
     int64_t preroll = 0;
+    // Opus: what the decoder puts out ahead of the sound, in 48 kHz samples.
+    int32_t pre_skip = 0;
 
     int32_t blocksize[2] = {0, 0};
     VorbisModes modes;
@@ -596,7 +598,8 @@ private:
       track.format.audio.sample_rate = load_u32_le(op.packet + 12);
       // Opus granule positions count 48 kHz samples whatever the input rate.
       track.time_base = {1, 48000};
-      stream.preroll = load_u16_le(op.packet + 10) + OPUS_PREROLL;
+      stream.pre_skip = load_u16_le(op.packet + 10);
+      stream.preroll = stream.pre_skip + OPUS_PREROLL;
       return true;
     }
     return false;
@@ -634,6 +637,11 @@ private:
         if (!parseIdentificationHeader(op, stream, track)) markHeadersComplete(stream);
       } else if (count == 1) {
         parseCommentHeader(op, track);
+        // Opus granule positions, and so the timestamps, count the pre-skip, which is what
+        // ENCODER_DELAY says. After the comments, which replace the track's metadata.
+        if (stream.codec_id == OM_CODEC_OPUS && stream.pre_skip > 0) {
+          track.metadata.setInt32(ENCODER_DELAY, stream.pre_skip);
+        }
         if (stream.codec_id == OM_CODEC_OPUS) markHeadersComplete(stream);
       } else {
         if (stream.codec_id == OM_CODEC_VORBIS) {

@@ -12,6 +12,7 @@
 #include <string_view>
 #include <util/id3_genres.hpp>
 #include <util/io_util.hpp>
+#include <util/loudness_tags.hpp>
 #include <vector>
 
 namespace openmedia {
@@ -369,7 +370,14 @@ inline void parseId3v2(std::span<const uint8_t> tag_data, Dictionary& metadata) 
         size_t desc_end = findNullTerminator(encoding, frame_body, desc_start);
         size_t term_len = nullTerminatorLength(encoding);
         size_t text_start = std::min(frame_body.size(), desc_end + term_len);
-        metadata.setString(COMMENT, decodeId3Text(encoding, frame_body.subspan(text_start)));
+        // iTunes keeps its gapless and loudness data in comments told apart by description:
+        // iTunSMPB is read, and iTunNORM, iTunPGAP and the rest are not what a person wrote.
+        const std::string desc = decodeId3Text(encoding, frame_body.subspan(desc_start, desc_end - desc_start));
+        if (const Key* key = loudnessKeyForTagName(desc)) {
+          metadata.setString(*key, decodeId3Text(encoding, frame_body.subspan(text_start)));
+        } else if (!(desc.size() > 4 && desc.compare(0, 4, "iTun") == 0)) {
+          metadata.setString(COMMENT, decodeId3Text(encoding, frame_body.subspan(text_start)));
+        }
       }
     } else if (frame_id == "USLT" || frame_id == "ULT") {
       if (frame_body.size() >= 3) {
@@ -397,6 +405,8 @@ inline void parseId3v2(std::span<const uint8_t> tag_data, Dictionary& metadata) 
         int total = 0;
         auto [p, ec] = std::from_chars(val.data(), val.data() + val.size(), total);
         if (ec == std::errc {} && total > 0) metadata.setInt32(DISC_TOTAL, total);
+      } else if (const Key* key = loudnessKeyForTagName(desc)) {
+        metadata.setString(*key, val);
       } else if (iequals(desc, "BPM")) {
         int bpm = 0;
         auto [p, ec] = std::from_chars(val.data(), val.data() + val.size(), bpm);

@@ -25,6 +25,7 @@
 #include <util/date_time.hpp>
 #include <util/demuxer_base.hpp>
 #include <util/io_util.hpp>
+#include <util/loudness_tags.hpp>
 #include <vector>
 
 namespace openmedia {
@@ -139,6 +140,11 @@ static auto metadataKeyForTagName(std::string_view name, uint64_t target_type)
   const bool album_level = target_type >= MKV_TARGET_TYPE_ALBUM;
 
   if (name == "TITLE") return album_level ? &ALBUM : &TITLE;
+  // Matroska's own spelling of ReplayGain; the album's at the album's level. Files muxed from
+  // other containers carry REPLAYGAIN_TRACK_GAIN and the rest instead, read below.
+  if (name == "REPLAYGAIN_GAIN") return album_level ? &REPLAYGAIN_ALBUM_GAIN : &REPLAYGAIN_TRACK_GAIN;
+  if (name == "REPLAYGAIN_PEAK") return album_level ? &REPLAYGAIN_ALBUM_PEAK : &REPLAYGAIN_TRACK_PEAK;
+  if (const Key* key = loudnessKeyForTagName(name)) return key;
   if (name == "ARTIST" || name == "LEAD_PERFORMER") {
     return album_level ? &ALBUM_ARTIST : &ARTIST;
   }
@@ -925,6 +931,13 @@ private:
         }
 
         applyTrackMetadata(t, track);
+        // CodecDelay is what Opus calls pre-skip, in nanoseconds, and the block timestamps count
+        // it, which is what ENCODER_DELAY says.
+        const uint32_t decoded_rate = track.format.codec_id == OM_CODEC_OPUS ? 48000 : track.format.audio.sample_rate;
+        if (const unsigned long long delay_ns = t->GetCodecDelay(); delay_ns > 0 && decoded_rate > 0) {
+          const auto frames = static_cast<int64_t>((static_cast<double>(delay_ns) * decoded_rate) / 1e9 + 0.5);
+          if (frames > 0 && frames <= INT32_MAX) track.metadata.setInt32(ENCODER_DELAY, static_cast<int32_t>(frames));
+        }
 
         tracks_.push_back(track);
         track_map_[static_cast<int32_t>(t->GetNumber())] = next_index++;

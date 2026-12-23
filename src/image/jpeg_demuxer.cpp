@@ -1,6 +1,9 @@
+#include <cstring>
+#include <vector>
 #include <util/demuxer_base.hpp>
 #include <util/io_util.hpp>
 #include <openmedia/format_api.hpp>
+#include <openmedia/metadata_keys.hpp>
 #include <openmedia/packet.hpp>
 #include <openmedia/track.hpp>
 
@@ -9,6 +12,7 @@ namespace openmedia {
 class JPEGDemuxer final : public BaseDemuxer {
   uint32_t width_ = 0;
   uint32_t height_ = 0;
+  std::vector<uint8_t> exif_;
   bool packet_read_ = false;
 
   // 0xC0..0xCF are the frame headers except for DHT, JPG and DAC.
@@ -76,6 +80,19 @@ public:
         return OM_FORMAT_PARSE_FAILED;
       }
 
+      // APP1 "Exif\0\0": keep the TIFF-structured block that follows.
+      if (marker == 0xE1 && exif_.empty() && length > 2 + 6) {
+        std::vector<uint8_t> app1(length - 2);
+        if (input_->read(app1) < app1.size()) {
+          return OM_IO_NOT_ENOUGH_DATA;
+        }
+        static constexpr uint8_t EXIF_ID[6] = {'E', 'x', 'i', 'f', 0, 0};
+        if (std::memcmp(app1.data(), EXIF_ID, sizeof(EXIF_ID)) == 0) {
+          exif_.assign(app1.begin() + sizeof(EXIF_ID), app1.end());
+        }
+        continue;
+      }
+
       if (!isSOF(marker)) {
         if (!input_->skip(length - 2)) {
           return OM_IO_NOT_ENOUGH_DATA;
@@ -106,6 +123,9 @@ public:
     track.format.video.height = height_;
     track.time_base = {1, 1};
     track.duration = 1;
+    if (!exif_.empty()) {
+      track.metadata.setBinary(EXIF, exif_);
+    }
 
     tracks_.push_back(track);
 

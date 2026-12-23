@@ -4,6 +4,9 @@
 #include <openmedia/packet.hpp>
 #include <openmedia/track.hpp>
 #include <tiffio.h>
+#include <cstdarg>
+#include <cstdio>
+#include <openmedia/log.hpp>
 
 namespace openmedia {
 
@@ -73,6 +76,31 @@ class TIFFDemuxer final : public BaseDemuxer {
     // Nothing to do
   }
 
+  // libtiff prints to stderr by default; route it to the log instead.
+  static int tiff_message(TIFF* /*tiff*/, void* user_data, const char* module, const char* fmt, va_list ap) {
+    char message[512];
+    std::vsnprintf(message, sizeof(message), fmt, ap);
+    log(OM_CATEGORY_DEMUXER, user_data ? OM_LEVEL_WARNING : OM_LEVEL_DEBUG, "libtiff {}: {}", module ? module : "", message);
+    return 1;
+  }
+
+  auto tiff_open() -> TIFF* {
+#if TIFFLIB_VERSION >= 20221213 // 4.5.0: per-handle handlers
+    TIFFOpenOptions* opts = TIFFOpenOptionsAlloc();
+    if (!opts) return nullptr;
+    static int error_tag;
+    TIFFOpenOptionsSetErrorHandlerExtR(opts, tiff_message, &error_tag);
+    TIFFOpenOptionsSetWarningHandlerExtR(opts, tiff_message, nullptr);
+    TIFF* tiff = TIFFClientOpenExt("memory", "r", reinterpret_cast<thandle_t>(input_.get()), tiff_read, tiff_write,
+                                   tiff_seek, tiff_close, tiff_size, tiff_map_file, tiff_unmap_file, opts);
+    TIFFOpenOptionsFree(opts);
+    return tiff;
+#else
+    return TIFFClientOpen("memory", "r", reinterpret_cast<thandle_t>(input_.get()), tiff_read, tiff_write, tiff_seek,
+                          tiff_close, tiff_size, tiff_map_file, tiff_unmap_file);
+#endif
+  }
+
 public:
   auto open(std::unique_ptr<InputStream> input) -> OMError override {
     input_ = std::move(input);
@@ -101,17 +129,7 @@ public:
     }
 
     input_->seek(0, Whence::BEG);
-    TIFF* tiff = TIFFClientOpen(
-        "memory",
-        "r",
-        reinterpret_cast<thandle_t>(input_.get()),
-        tiff_read,
-        tiff_write,
-        tiff_seek,
-        tiff_close,
-        tiff_size,
-        tiff_map_file,
-        tiff_unmap_file);
+    TIFF* tiff = tiff_open();
 
     if (!tiff) {
       return OM_FORMAT_PARSE_FAILED;
@@ -123,7 +141,8 @@ public:
     TIFFGetField(tiff, TIFFTAG_SAMPLESPERPIXEL, &samples_per_pixel_);
     TIFFGetField(tiff, TIFFTAG_PHOTOMETRIC, &photometric_);
     TIFFGetField(tiff, TIFFTAG_PLANARCONFIG, &planar_config_);
-    TIFFGetField(tiff, TIFFTAG_EXTRASAMPLES, &extra_samples_, nullptr);
+    uint16_t* extra_types = nullptr; // libtiff writes this pointer, so it must not be null
+    TIFFGetField(tiff, TIFFTAG_EXTRASAMPLES, &extra_samples_, &extra_types);
 
     TIFFClose(tiff);
 
