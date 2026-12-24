@@ -3,9 +3,12 @@
 #include <mkvparser/mkvparser.h>
 #include <mkvparser/mkvreader.h>
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <annexb.hpp>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <format>
 #include <limits>
 #include <map>
@@ -47,6 +50,8 @@ static constexpr uint64_t MKV_TAG_NAME = 0x45A3;
 static constexpr uint64_t MKV_TAG_STRING = 0x4487;
 
 static constexpr uint64_t MKV_CUES = 0x1C53BB6B;
+
+static constexpr uint64_t MKV_TRACK_TYPE_SUBTITLE = 0x11;
 
 static constexpr uint64_t MKV_ATTACHMENTS = 0x1941A469;
 static constexpr uint64_t MKV_ATTACHED_FILE = 0x61A7;
@@ -1150,12 +1155,40 @@ private:
     }
   }
 
+  // The payload of an element the seek head points at. mkvparser itself only takes what comes
+  // before the first cluster, and tags may come after the last.
+  auto seekElement(uint64_t id, long long& start, long long& size) -> bool {
+    const mkvparser::SeekHead* head = segment_->GetSeekHead();
+    if (!head || !mkv_reader_) return false;
+    for (int i = 0; i < head->GetCount(); ++i) {
+      const mkvparser::SeekHead::Entry* entry = head->GetEntry(i);
+      if (!entry || entry->id != static_cast<long long>(id)) continue;
+      const long long at = segment_->m_start + entry->pos;
+      std::array<uint8_t, 12> header {};
+      if (mkv_reader_->Read(at, static_cast<long>(header.size()), header.data()) != 0) return false;
+      size_t pos = 0;
+      const auto found = readEbmlVint(header, pos, false);
+      const auto length = readEbmlVint(header, pos, true);
+      if (!found || *found != id || !length) return false;
+      start = at + static_cast<long long>(pos);
+      size = static_cast<long long>(*length);
+      return true;
+    }
+    return false;
+  }
+
   // mkvparser parses SimpleTags but drops the targets, so the element is walked here.
   void parseTagsMetadata() {
-    const mkvparser::Tags* tags = segment_->GetTags();
-    if (!tags) return;
+    long long start = -1;
+    long long size = 0;
+    if (const mkvparser::Tags* tags = segment_->GetTags()) {
+      start = tags->m_start;
+      size = tags->m_size;
+    } else if (!seekElement(libwebm::kMkvTags, start, size)) {
+      return;
+    }
 
-    const auto buffer = readElement(tags->m_start, tags->m_size);
+    const auto buffer = readElement(start, size);
     if (buffer.empty()) return;
 
     const auto root = std::span<const uint8_t>(buffer);
@@ -1515,27 +1548,47 @@ private:
   }
 };
 
+// Holds what libwebm writes until the muxer flushes it, so the block a frame has just gone into
+// can still be changed: libwebm only writes blocks in timestamp order, and a frame that shows
+// later than it decodes gets its presentation time put into the block afterwards.
 class OutputStreamMkvWriter final : public mkvmuxer::IMkvWriter {
   std::unique_ptr<OutputStream> output_;
+  std::vector<uint8_t> held_;
+  bool failed_ = false;
+  // libwebm keeps room for five seek entries at the start of the segment and fills it in at the
+  // end: where the segment's payload and that room start and end, and a copy of what went in.
+  int64_t payload_pos_ = -1;
+  int64_t seek_room_end_ = -1;
+  std::vector<uint8_t> seek_room_;
 
 public:
   explicit OutputStreamMkvWriter(std::unique_ptr<OutputStream> output)
       : output_(std::move(output)) {}
 
+  ~OutputStreamMkvWriter() override { flush(); }
+
   auto Write(const void* buf, mkvmuxer::uint32 len) -> mkvmuxer::int32 override {
-    if (!output_ || !output_->isValid() || !buf || len == 0) return -1;
-    const auto data = std::span<const uint8_t>(static_cast<const uint8_t*>(buf), len);
-    const size_t written = output_->write(data);
-    return (written == len) ? 0 : -1;
+    if (!output_ || !output_->isValid() || !buf || len == 0 || failed_) return -1;
+    const auto* bytes = static_cast<const uint8_t*>(buf);
+    if (seek_room_end_ > payload_pos_) {
+      const int64_t at = Position();
+      const int64_t from = std::max(at, payload_pos_);
+      const int64_t to = std::min<int64_t>(at + len, seek_room_end_);
+      if (from < to) {
+        std::copy(bytes + (from - at), bytes + (to - at), seek_room_.begin() + (from - payload_pos_));
+      }
+    }
+    held_.insert(held_.end(), bytes, bytes + len);
+    return 0;
   }
 
   auto Position() const -> mkvmuxer::int64 override {
     if (!output_) return -1;
-    return output_->tell();
+    return output_->tell() + static_cast<mkvmuxer::int64>(held_.size());
   }
 
   auto Position(mkvmuxer::int64 position) -> mkvmuxer::int32 override {
-    if (!output_ || !output_->canSeek()) return -1;
+    if (!output_ || !output_->canSeek() || !flush()) return -1;
     return output_->seek(position, Whence::BEG) ? 0 : -1;
   }
 
@@ -1544,22 +1597,310 @@ public:
   }
 
   void ElementStartNotify(mkvmuxer::uint64 element_id, mkvmuxer::int64 position) override {
-    (void) element_id;
-    (void) position;
+    if (element_id == libwebm::kMkvSegment && payload_pos_ < 0) {
+      payload_pos_ = position + 4 + 8; // the ID, then a size libwebm always codes in 8 bytes
+    } else if (element_id == libwebm::kMkvInfo && payload_pos_ >= 0 && seek_room_end_ < 0) {
+      // The room is all that comes before the Info, which libwebm writes right after it.
+      seek_room_end_ = position;
+      seek_room_.assign(static_cast<size_t>(std::max<int64_t>(position - payload_pos_, 0)), 0);
+    }
+  }
+
+  // Swaps the seek entry for `replaced` for one to `id` at file offset `position`, and gives the
+  // segment its size up to `end`: for an element written after libwebm has finished, which has
+  // no room for a sixth entry. Returns false when the seek head is not as libwebm writes it.
+  auto reindex(uint32_t replaced, uint32_t id, int64_t position, int64_t end) -> bool {
+    if (!output_ || !output_->canSeek() || seek_room_.empty() || !flush()) return false;
+    const std::span<const uint8_t> room = seek_room_;
+
+    // The seek head as it stands: SeekHead { Seek { SeekID, SeekPosition } ... }.
+    size_t pos = 0;
+    uint64_t head_size = 0;
+    if (readId(room, pos) != libwebm::kMkvSeekHead || !readSize(room, pos, head_size) ||
+        head_size > room.size() - pos) {
+      return false;
+    }
+    std::vector<std::pair<uint64_t, uint64_t>> entries; // (ID, offset in the segment)
+    const size_t head_end = pos + head_size;
+    while (pos < head_end) {
+      uint64_t seek_size = 0;
+      if (readId(room, pos) != libwebm::kMkvSeek || !readSize(room, pos, seek_size) || seek_size > head_end - pos) {
+        return false;
+      }
+      const size_t seek_end = pos + seek_size;
+      std::pair<uint64_t, uint64_t> entry {0, 0};
+      while (pos < seek_end) {
+        const uint64_t child = readId(room, pos);
+        uint64_t size = 0;
+        if (!readSize(room, pos, size) || size > 8 || size > seek_end - pos) return false;
+        uint64_t value = 0;
+        for (uint64_t i = 0; i < size; ++i) value = value << 8 | room[pos + i];
+        pos += size;
+        if (child == libwebm::kMkvSeekID) entry.first = value;
+        if (child == libwebm::kMkvSeekPosition) entry.second = value;
+      }
+      if (entry.first != replaced) entries.push_back(entry);
+    }
+    entries.emplace_back(id, static_cast<uint64_t>(position - payload_pos_));
+
+    // Laid out again, the rest of the room a Void: one of at least two bytes, so a single byte
+    // left over goes into a wider position instead.
+    std::vector<uint8_t> out;
+    for (int widen = 0; widen < 2; ++widen) {
+      std::vector<uint8_t> body;
+      for (size_t i = 0; i < entries.size(); ++i) {
+        std::vector<uint8_t> seek;
+        putUInt(seek, libwebm::kMkvSeekID, entries[i].first, 0);
+        putUInt(seek, libwebm::kMkvSeekPosition, entries[i].second, i == 0 ? widen : 0);
+        putId(body, libwebm::kMkvSeek);
+        putSize(body, seek.size());
+        body.insert(body.end(), seek.begin(), seek.end());
+      }
+      out.clear();
+      putId(out, libwebm::kMkvSeekHead);
+      putSize(out, body.size());
+      out.insert(out.end(), body.begin(), body.end());
+      if (out.size() > room.size()) return false;
+      if (room.size() - out.size() != 1) break;
+    }
+    const size_t left = room.size() - out.size();
+    if (left == 1) return false;
+    if (left > 0) {
+      out.push_back(static_cast<uint8_t>(libwebm::kMkvVoid));
+      if (left - 2 < 0x7F) {
+        out.push_back(static_cast<uint8_t>(0x80 | (left - 2)));
+      } else {
+        out.push_back(0x01); // an 8-byte size
+        for (int shift = 48; shift >= 0; shift -= 8) out.push_back(static_cast<uint8_t>((left - 9) >> shift));
+      }
+      out.resize(room.size(), 0);
+    }
+
+    std::array<uint8_t, 8> size_field {0x01};
+    const auto segment_size = static_cast<uint64_t>(end - payload_pos_);
+    for (int i = 1; i < 8; ++i) size_field[i] = static_cast<uint8_t>(segment_size >> (8 * (7 - i)));
+
+    const bool ok = output_->seek(payload_pos_ - 8, Whence::BEG) && output_->write(size_field) == size_field.size() &&
+                    output_->write(out) == out.size();
+    return output_->seek(end, Whence::BEG) && ok;
+  }
+
+  // What has been written and not yet flushed.
+  auto held() -> std::span<uint8_t> { return held_; }
+
+  auto flush() -> bool {
+    if (!held_.empty() && output_ && !failed_) {
+      failed_ = output_->write(held_) != held_.size();
+    }
+    held_.clear();
+    return !failed_;
+  }
+
+private:
+  static auto readId(std::span<const uint8_t> data, size_t& pos) -> uint64_t {
+    if (pos >= data.size() || data[pos] == 0) return 0;
+    const int length = std::countl_zero(data[pos]) + 1;
+    if (length > 4 || pos + length > data.size()) return 0;
+    uint64_t id = 0;
+    for (int i = 0; i < length; ++i) id = id << 8 | data[pos++];
+    return id;
+  }
+
+  static auto readSize(std::span<const uint8_t> data, size_t& pos, uint64_t& size) -> bool {
+    if (pos >= data.size() || data[pos] == 0) return false;
+    const int length = std::countl_zero(data[pos]) + 1;
+    if (pos + length > data.size()) return false;
+    size = data[pos++] & (0xFF >> length);
+    for (int i = 1; i < length; ++i) size = size << 8 | data[pos++];
+    return true;
+  }
+
+  static void putId(std::vector<uint8_t>& out, uint64_t id) {
+    int bytes = 1;
+    while (bytes < 4 && (id >> (8 * bytes)) != 0) ++bytes;
+    for (int i = bytes - 1; i >= 0; --i) out.push_back(static_cast<uint8_t>(id >> (8 * i)));
+  }
+
+  static void putSize(std::vector<uint8_t>& out, uint64_t size) {
+    if (size < 0x7F) {
+      out.push_back(static_cast<uint8_t>(0x80 | size));
+    } else {
+      out.push_back(static_cast<uint8_t>(0x40 | (size >> 8)));
+      out.push_back(static_cast<uint8_t>(size));
+    }
+  }
+
+  // An unsigned integer element in as few bytes as hold it, plus `extra`.
+  static void putUInt(std::vector<uint8_t>& out, uint64_t id, uint64_t value, int extra) {
+    int bytes = 1;
+    while (bytes < 8 && (value >> (8 * bytes)) != 0) ++bytes;
+    bytes = std::min(bytes + extra, 8);
+    putId(out, id);
+    putSize(out, static_cast<uint64_t>(bytes));
+    for (int i = bytes - 1; i >= 0; --i) out.push_back(static_cast<uint8_t>(value >> (8 * i)));
   }
 };
 
+// ---- Subtitles, as Matroska's text codecs carry them --------------------------------------------
+
+// The text of a 3GPP timed text sample: a 16-bit length, the text in UTF-8 or UTF-16 with a byte
+// order mark, then style boxes Matroska has no place for.
+static auto tx3gText(std::span<const uint8_t> sample) -> std::string {
+  if (sample.size() < 2) return {};
+  const size_t length = std::min<size_t>((size_t {sample[0]} << 8) | sample[1], sample.size() - 2);
+  const auto text = sample.subspan(2, length);
+  if (text.size() < 2 || !((text[0] == 0xFE && text[1] == 0xFF) || (text[0] == 0xFF && text[1] == 0xFE))) {
+    return {reinterpret_cast<const char*>(text.data()), text.size()};
+  }
+  const bool big_endian = text[0] == 0xFE;
+  std::string out;
+  for (size_t i = 2; i + 1 < text.size(); i += 2) {
+    uint32_t c = big_endian ? (text[i] << 8 | text[i + 1]) : (text[i + 1] << 8 | text[i]);
+    if (c >= 0xD800 && c < 0xDC00 && i + 3 < text.size()) {
+      const uint32_t low = big_endian ? (text[i + 2] << 8 | text[i + 3]) : (text[i + 3] << 8 | text[i + 2]);
+      if (low >= 0xDC00 && low < 0xE000) {
+        c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+        i += 2;
+      }
+    }
+    if (c < 0x80) {
+      out += static_cast<char>(c);
+    } else if (c < 0x800) {
+      out += static_cast<char>(0xC0 | c >> 6);
+      out += static_cast<char>(0x80 | (c & 0x3F));
+    } else if (c < 0x10000) {
+      out += static_cast<char>(0xE0 | c >> 12);
+      out += static_cast<char>(0x80 | (c >> 6 & 0x3F));
+      out += static_cast<char>(0x80 | (c & 0x3F));
+    } else {
+      out += static_cast<char>(0xF0 | c >> 18);
+      out += static_cast<char>(0x80 | (c >> 12 & 0x3F));
+      out += static_cast<char>(0x80 | (c >> 6 & 0x3F));
+      out += static_cast<char>(0x80 | (c & 0x3F));
+    }
+  }
+  return out;
+}
+
+// The cue text of an ISO BMFF WebVTT sample: the payl boxes of its vttc boxes. Empty for a vtte,
+// which only fills a gap. nullopt when the sample is not boxes, so already plain text.
+static auto wvttText(std::span<const uint8_t> sample) -> std::optional<std::string> {
+  auto boxes = [](std::span<const uint8_t> data, auto&& visit) -> bool {
+    size_t pos = 0;
+    while (pos + 8 <= data.size()) {
+      const size_t size = (size_t {data[pos]} << 24) | (size_t {data[pos + 1]} << 16) |
+                          (size_t {data[pos + 2]} << 8) | data[pos + 3];
+      if (size < 8 || pos + size > data.size()) return false;
+      visit(std::string_view(reinterpret_cast<const char*>(data.data() + pos + 4), 4),
+            data.subspan(pos + 8, size - 8));
+      pos += size;
+    }
+    return pos == data.size();
+  };
+  bool known = false;
+  std::string text;
+  const bool tiled = boxes(sample, [&](std::string_view type, std::span<const uint8_t> body) {
+    if (type == "vtte") known = true;
+    if (type != "vttc") return;
+    known = true;
+    boxes(body, [&](std::string_view inner, std::span<const uint8_t> payload) {
+      if (inner != "payl") return;
+      if (!text.empty()) text += '\n';
+      text.append(reinterpret_cast<const char*>(payload.data()), payload.size());
+    });
+  });
+  if (!tiled || !known) return std::nullopt;
+  return text;
+}
+
+// An ASS event the way S_TEXT/ASS stores it: ReadOrder, Layer, Style, Name, MarginL, MarginR,
+// MarginV, Effect, Text, the times being the block's. A script's "Dialogue:" line loses its
+// Start and End fields and gains the read order; anything else is taken to be stored that way.
+static auto assBlockText(std::string_view event, int64_t read_order) -> std::string {
+  constexpr std::string_view DIALOGUE = "Dialogue:";
+  if (!event.starts_with(DIALOGUE)) return std::string(event);
+  event.remove_prefix(DIALOGUE.size());
+  while (!event.empty() && event.front() == ' ') event.remove_prefix(1);
+  while (!event.empty() && (event.back() == '\n' || event.back() == '\r')) event.remove_suffix(1);
+  // Layer, Start, End, then the rest from Style on.
+  const size_t layer_end = event.find(',');
+  const size_t start_end = layer_end == std::string_view::npos ? layer_end : event.find(',', layer_end + 1);
+  const size_t end_end = start_end == std::string_view::npos ? start_end : event.find(',', start_end + 1);
+  if (end_end == std::string_view::npos) return std::string(event);
+  return std::format("{},{},{}", read_order, event.substr(0, layer_end), event.substr(end_end + 1));
+}
+
+// What a player needs to show ASS with no script header of its own.
+static constexpr std::string_view DEFAULT_ASS_HEADER =
+    "[Script Info]\r\nScriptType: v4.00+\r\nPlayResX: 384\r\nPlayResY: 288\r\nScaledBorderAndShadow: yes\r\n\r\n"
+    "[V4+ Styles]\r\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+    "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+    "MarginL, MarginR, MarginV, Encoding\r\n"
+    "Style: Default,Arial,16,&Hffffff,&Hffffff,&H0,&H0,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,0\r\n\r\n"
+    "[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n";
+
 class MatroskaMuxer final : public BaseMuxer {
+  // A packet waiting for its turn: libwebm takes frames of all tracks in one non-decreasing
+  // order of time, and refuses the rest.
+  struct Pending {
+    int32_t track = -1;
+    int64_t order_ns = 0;    // when it goes in: decode time, or the block time it will have
+    int64_t pts_ns = 0;
+    int64_t duration_ns = 0;
+    bool keyframe = false;
+    std::vector<uint8_t> data;
+  };
+
+  struct TrackState {
+    uint64_t number = 0;
+    OMMediaType type = OM_MEDIA_NONE;
+    OMCodecId codec = OM_CODEC_NONE;
+    Rational time_base {};
+    // Priming the packets' times count, ENCODER_DELAY; with what was stamped before zero, the
+    // CodecDelay a player subtracts from every block time.
+    int64_t encoder_delay_ns = 0;
+    // Priming stamped before zero, moved after it, since a Matroska block of the first cluster
+    // cannot come before the cluster.
+    int64_t priming_shift_ns = 0;
+    bool seen = false;
+    int64_t next_ns = 0;       // where a packet with no time at all goes
+    size_t queued = 0;         // its packets in queue_
+    // Whether its decode times are to be derived: -1 undecided until its first packet.
+    int8_t derive_dts = -1;
+    // Video with no decode times, waiting until enough later frames are known to give one.
+    std::deque<Pending> reorder;
+    int64_t last_derived_ns = std::numeric_limits<int64_t>::min();
+    int64_t read_order = 0;    // of ASS events
+  };
+
+  // Frames that show in another order than they decode get a decode time from the smallest
+  // presentation time among this many frames.
+  static constexpr size_t REORDER_WINDOW = 16;
+  // How far apart in time the tracks may get before the queue goes on without the one behind.
+  static constexpr int64_t MAX_INTERLEAVE_NS = 10'000'000'000LL;
+
   std::unique_ptr<OutputStreamMkvWriter> mkv_writer_;
   std::unique_ptr<mkvmuxer::Segment> segment_;
-  std::map<int32_t, uint64_t> track_index_to_tracknum_;
-  std::map<uint64_t, int32_t> tracknum_to_track_index_;
+  std::vector<TrackState> states_;
+  std::map<std::pair<int64_t, uint64_t>, Pending> queue_; // by (order, arrival)
+  uint64_t arrivals_ = 0;
   int32_t next_track_index_ = 0;
   static constexpr int64_t kDefaultTimecodeScale = 1'000'000LL;
   bool writing_started_ = false;
+  // Added to every time so that none falls before zero.
+  int64_t start_shift_ns_ = 0;
+  uint64_t last_fed_ns_ = 0;
+  uint64_t end_ns_ = 0;
+  bool warned_late_ = false;
+  // Cue times libwebm takes from the decode time of a keyframe, by (track, timecode), and the
+  // presentation timecode that goes there instead.
+  std::map<std::pair<uint64_t, uint64_t>, uint64_t> cue_times_;
   // Chapters and tags go into the segment header, which libwebm writes with the first frame.
   Dictionary metadata_;
   std::vector<Chapter> chapters_;
+  // libwebm's seek head holds five entries: Info, Tracks, the first Cluster and Cues leave room
+  // for Chapters or Tags, not both. With chapters the tags are written after everything else.
+  std::unique_ptr<mkvmuxer::Tags> trailing_tags_;
   bool header_described_ = false;
 
 public:
@@ -1592,10 +1933,7 @@ public:
 
     opened_ = true;
     finalized_ = false;
-    writing_started_ = false;
-    header_described_ = false;
-    metadata_ = {};
-    chapters_.clear();
+    resetState();
 
     return OM_SUCCESS;
   }
@@ -1625,10 +1963,7 @@ public:
     }
     segment_.reset();
     mkv_writer_.reset();
-    track_index_to_tracknum_.clear();
-    tracknum_to_track_index_.clear();
-    next_track_index_ = 0;
-    writing_started_ = false;
+    resetState();
     BaseMuxer::close();
   }
 
@@ -1637,12 +1972,42 @@ public:
       return OM_SUCCESS;
     }
 
+    // What the reorder windows and the interleaving queue still hold.
+    for (size_t i = 0; i < states_.size(); ++i) {
+      while (!states_[i].reorder.empty()) releaseReordered(static_cast<int32_t>(i));
+    }
+    if (const OMError err = drain(true); err != OM_SUCCESS) return err;
+
     if (!writing_started_) {
       log(OM_CATEGORY_MUXER, OM_LEVEL_WARNING, "Finalizing muxer without writing any frames");
-      describeHeader();
+      startWriting();
     }
 
-    if (!segment_->Finalize()) {
+    // Seek to a keyframe's presentation time, which the cues otherwise give as its decode time.
+    if (mkvmuxer::Cues* cues = segment_->GetCues()) {
+      for (int32_t i = 0; i < cues->cue_entries_size(); ++i) {
+        mkvmuxer::CuePoint* cue = cues->GetCueByIndex(i);
+        if (!cue) continue;
+        const auto it = cue_times_.find({cue->track(), cue->time()});
+        if (it != cue_times_.end()) cue->set_time(it->second);
+      }
+    }
+    // The last frame to show is not always the last to decode, which is all libwebm goes by.
+    const uint64_t scale = timecodeScale();
+    if (end_ns_ > 0) segment_->set_duration(static_cast<double>(end_ns_) / static_cast<double>(scale));
+
+    const bool finalized = segment_->Finalize();
+    bool flushed = mkv_writer_->flush();
+    if (finalized && flushed && trailing_tags_ && trailing_tags_->Count() > 0) {
+      // The tags that had no seek entry left in the header go last, in the place of the entry
+      // for the first cluster, which no player needs.
+      const int64_t tags_at = mkv_writer_->Position();
+      flushed = trailing_tags_->Write(mkv_writer_.get()) && mkv_writer_->flush();
+      if (flushed && !mkv_writer_->reindex(libwebm::kMkvCluster, libwebm::kMkvTags, tags_at, mkv_writer_->Position())) {
+        log(OM_CATEGORY_MUXER, OM_LEVEL_WARNING, "Matroska muxer: tags written after the clusters without a seek entry");
+      }
+    }
+    if (!finalized || !flushed) {
       log(OM_CATEGORY_MUXER, OM_LEVEL_ERROR, "Failed to finalize Matroska segment");
       return OM_FORMAT_MUXING_FAILED;
     }
@@ -1652,7 +2017,7 @@ public:
   }
 
   auto addTrack(const Track& track) -> int32_t override {
-    if (!opened_ || finalized_) {
+    if (!opened_ || finalized_ || writing_started_) {
       log(OM_CATEGORY_MUXER, OM_LEVEL_ERROR, "Cannot add track: muxer not in valid state");
       return -1;
     }
@@ -1663,6 +2028,8 @@ public:
       track_number = addVideoTrack(track);
     } else if (track.format.type == OM_MEDIA_AUDIO) {
       track_number = addAudioTrack(track);
+    } else if (track.format.type == OM_MEDIA_SUBTITLE) {
+      track_number = addSubtitleTrack(track);
     } else {
       log(OM_CATEGORY_MUXER, OM_LEVEL_ERROR, "Unsupported track type for Matroska muxing");
       return -1;
@@ -1674,8 +2041,18 @@ public:
     }
 
     const int32_t track_index = next_track_index_++;
-    track_index_to_tracknum_[track_index] = track_number;
-    tracknum_to_track_index_[track_number] = track_index;
+
+    TrackState state;
+    state.number = track_number;
+    state.type = track.format.type;
+    state.codec = track.format.codec_id;
+    state.time_base = track.time_base;
+    if (track.format.type == OM_MEDIA_AUDIO) {
+      const uint32_t rate = track.format.codec_id == OM_CODEC_OPUS ? 48000 : track.format.audio.sample_rate;
+      const int32_t delay = track.metadata.getInt32(ENCODER_DELAY, 0);
+      if (delay > 0 && rate > 0) state.encoder_delay_ns = static_cast<int64_t>(delay) * 1'000'000'000LL / rate;
+    }
+    states_.push_back(std::move(state));
 
     Track stored_track = track;
     stored_track.index = track_index;
@@ -1690,83 +2067,245 @@ public:
       return OM_FORMAT_MUXING_FAILED;
     }
 
-    if (packet.stream_index < 0) {
-      log(OM_CATEGORY_MUXER, OM_LEVEL_ERROR, "Invalid stream index in packet");
-      return OM_COMMON_INVALID_ARGUMENT;
-    }
-
-    auto it = track_index_to_tracknum_.find(packet.stream_index);
-    if (it == track_index_to_tracknum_.end()) {
+    if (packet.stream_index < 0 || packet.stream_index >= static_cast<int32_t>(states_.size())) {
       log(OM_CATEGORY_MUXER, OM_LEVEL_ERROR, std::format("No track found for stream index, {}", packet.stream_index));
       return OM_FORMAT_STREAM_NOT_FOUND;
     }
 
-    const uint64_t track_number = it->second;
-
-    int64_t timestamp_ns = 0;
-    if (packet.pts >= 0) {
-      const auto track_it = tracknum_to_track_index_.find(track_number);
-      if (track_it != tracknum_to_track_index_.end()) {
-        const int32_t idx = track_it->second;
-        if (idx >= 0 && idx < static_cast<int32_t>(tracks_.size())) {
-          const auto& trk = tracks_[idx];
-          if (trk.time_base.den > 0 && trk.time_base.num > 0) {
-            const double ts_seconds =
-                static_cast<double>(packet.pts) *
-                static_cast<double>(trk.time_base.num) /
-                static_cast<double>(trk.time_base.den);
-            timestamp_ns = static_cast<int64_t>(ts_seconds * 1'000'000'000.0);
-          }
-        }
-      }
-    } else if (packet.dts >= 0) {
-      const auto track_it = tracknum_to_track_index_.find(track_number);
-      if (track_it != tracknum_to_track_index_.end()) {
-        const int32_t idx = track_it->second;
-        if (idx >= 0 && idx < static_cast<int32_t>(tracks_.size())) {
-          const auto& trk = tracks_[idx];
-          if (trk.time_base.den > 0 && trk.time_base.num > 0) {
-            const double ts_seconds =
-                static_cast<double>(packet.dts) *
-                static_cast<double>(trk.time_base.num) /
-                static_cast<double>(trk.time_base.den);
-            timestamp_ns = static_cast<int64_t>(ts_seconds * 1'000'000'000.0);
-          }
-        }
-      }
-    } else {
-      log(OM_CATEGORY_MUXER, OM_LEVEL_ERROR, "Packet has no valid PTS or DTS");
+    TrackState& st = states_[static_cast<size_t>(packet.stream_index)];
+    if (st.time_base.num <= 0 || st.time_base.den <= 0) {
+      log(OM_CATEGORY_MUXER, OM_LEVEL_ERROR, "Track has no valid time base");
       return OM_FORMAT_INVALID_TIMESTAMP;
     }
 
-    if (timestamp_ns < 0) {
-      timestamp_ns = 0;
+    // -1 means unset; any other time, negative ones included, is a time.
+    const bool has_pts = packet.pts != -1;
+    const bool has_dts = packet.dts != -1;
+    Pending p;
+    p.track = packet.stream_index;
+    p.pts_ns = has_pts ? toNs(packet.pts, st.time_base) : has_dts ? toNs(packet.dts, st.time_base) : st.next_ns;
+    p.duration_ns = packet.duration > 0 ? toNs(packet.duration, st.time_base) : 0;
+    p.keyframe = packet.is_keyframe;
+    st.next_ns = p.pts_ns + p.duration_ns;
+
+    if (st.type == OM_MEDIA_SUBTITLE) {
+      std::optional<std::string> text = subtitleText(st, packet.bytes);
+      if (!text) return OM_SUCCESS; // a gap between cues, which Matroska leaves empty
+      p.data.assign(text->begin(), text->end());
+    } else {
+      p.data.assign(packet.bytes.begin(), packet.bytes.end());
+    }
+
+    if (st.type == OM_MEDIA_AUDIO) {
+      // Priming before zero: the first packet has the earliest time, and the header, CodecDelay
+      // included, is not out until every track has had one.
+      if (!st.seen && !writing_started_ && p.pts_ns < 0) st.priming_shift_ns = -p.pts_ns;
+      p.order_ns = p.pts_ns + st.priming_shift_ns;
+    } else if (st.type == OM_MEDIA_VIDEO) {
+      if (st.derive_dts < 0) {
+        // A codec that may reorder frames, without decode times of its own: the Matroska demuxer
+        // stamps each frame's presentation time as its decode time too.
+        const OMCodecId c = st.codec;
+        const bool reorders = c == OM_CODEC_H264 || c == OM_CODEC_HEVC || c == OM_CODEC_VVC ||
+                              c == OM_CODEC_MPEG4 || c == OM_CODEC_H262 || c == OM_CODEC_EVC;
+        st.derive_dts = reorders && has_pts && (!has_dts || packet.dts == packet.pts) ? 1 : 0;
+      }
+      if (st.derive_dts == 1 || !has_dts) {
+        st.seen = true;
+        st.reorder.push_back(std::move(p));
+        if (st.reorder.size() > REORDER_WINDOW) releaseReordered(packet.stream_index);
+        return drain(false);
+      }
+      // Frames that had no decode time go first, in the order they came.
+      while (!st.reorder.empty()) releaseReordered(packet.stream_index);
+      p.order_ns = toNs(packet.dts, st.time_base);
+    } else {
+      p.order_ns = p.pts_ns;
+    }
+    st.seen = true;
+    enqueue(std::move(p));
+    return drain(false);
+  }
+
+private:
+  void resetState() {
+    states_.clear();
+    queue_.clear();
+    arrivals_ = 0;
+    next_track_index_ = 0;
+    writing_started_ = false;
+    start_shift_ns_ = 0;
+    last_fed_ns_ = 0;
+    end_ns_ = 0;
+    warned_late_ = false;
+    cue_times_.clear();
+    header_described_ = false;
+    metadata_ = {};
+    chapters_.clear();
+    trailing_tags_.reset();
+  }
+
+  auto timecodeScale() const -> uint64_t {
+    const mkvmuxer::SegmentInfo* info = segment_ ? segment_->GetSegmentInfo() : nullptr;
+    return info && info->timecode_scale() > 0 ? info->timecode_scale() : kDefaultTimecodeScale;
+  }
+
+  static auto toNs(int64_t ts, Rational tb) -> int64_t {
+    const __int128 scaled = static_cast<__int128>(ts) * tb.num * 1'000'000'000LL;
+    __int128 q = scaled / tb.den;
+    if (scaled % tb.den != 0 && scaled < 0) --q; // floor, so that order is kept before zero too
+    return static_cast<int64_t>(q);
+  }
+
+  void enqueue(Pending p) {
+    ++states_[static_cast<size_t>(p.track)].queued;
+    const int64_t order = p.order_ns;
+    queue_.emplace(std::pair {order, arrivals_++}, std::move(p));
+  }
+
+  // The oldest frame of a track without decode times goes on with the earliest presentation time
+  // among the frames known: no later than its own, and no earlier than the one before.
+  void releaseReordered(int32_t track) {
+    TrackState& st = states_[static_cast<size_t>(track)];
+    if (st.reorder.empty()) return;
+    int64_t earliest = st.reorder.front().pts_ns;
+    for (const Pending& p : st.reorder) earliest = std::min(earliest, p.pts_ns);
+    Pending p = std::move(st.reorder.front());
+    st.reorder.pop_front();
+    p.order_ns = std::max(earliest, st.last_derived_ns);
+    st.last_derived_ns = p.order_ns;
+    enqueue(std::move(p));
+  }
+
+  // The next frame may go once every audio and video track has one waiting, or once the queue
+  // spans so much time that a track still behind has most likely ended.
+  auto ready() const -> bool {
+    if (queue_.empty()) return false;
+    const int64_t span = queue_.rbegin()->first.first - queue_.begin()->first.first;
+    if (span > MAX_INTERLEAVE_NS) return true;
+    return std::all_of(states_.begin(), states_.end(), [](const TrackState& st) {
+      return (st.type != OM_MEDIA_AUDIO && st.type != OM_MEDIA_VIDEO) || st.queued > 0;
+    });
+  }
+
+  auto drain(bool all) -> OMError {
+    while (!queue_.empty() && (all || ready())) {
+      if (!writing_started_) startWriting();
+      Pending p = std::move(queue_.begin()->second);
+      queue_.erase(queue_.begin());
+      --states_[static_cast<size_t>(p.track)].queued;
+      if (const OMError err = writeFrame(p); err != OM_SUCCESS) return err;
+    }
+    return OM_SUCCESS;
+  }
+
+  // Before the first frame, which writes the header: the shift that keeps every time at or past
+  // zero, and each audio track's CodecDelay.
+  void startWriting() {
+    int64_t earliest = 0;
+    for (const auto& [key, p] : queue_) {
+      const TrackState& st = states_[static_cast<size_t>(p.track)];
+      if (st.type != OM_MEDIA_AUDIO) earliest = std::min(earliest, p.pts_ns);
+    }
+    start_shift_ns_ = -earliest;
+
+    for (const TrackState& st : states_) {
+      if (st.type != OM_MEDIA_AUDIO) continue;
+      auto* track = segment_->GetTrackByNumber(st.number);
+      if (!track) continue;
+      const int64_t delay = st.encoder_delay_ns + st.priming_shift_ns;
+      if (delay > 0) track->set_codec_delay(static_cast<uint64_t>(delay));
+      // What the Opus mapping asks of a player that seeks: 80 ms of sound decoded and dropped.
+      if (st.codec == OM_CODEC_OPUS) track->set_seek_pre_roll(80'000'000ULL);
     }
 
     // libwebm defaults to 30-second clusters. Audio-only cues index those
     // clusters, so use a one-second interval to keep seeking responsive.
-    // Decide after all tracks were added; video retains its GOP boundaries.
-    if (!writing_started_ &&
-        std::none_of(tracks_.begin(), tracks_.end(), [](const Track& track) {
-          return track.format.type == OM_MEDIA_VIDEO;
-        })) {
+    // Video retains its GOP boundaries.
+    if (std::none_of(states_.begin(), states_.end(), [](const TrackState& st) { return st.type == OM_MEDIA_VIDEO; })) {
       segment_->set_max_cluster_duration(1'000'000'000ULL);
     }
 
-    const bool is_key = packet.is_keyframe;
-
     describeHeader();
-    if (!segment_->AddFrame(packet.bytes.data(), packet.bytes.size(),
-                            track_number, timestamp_ns, is_key)) {
+    writing_started_ = true;
+  }
+
+  auto writeFrame(const Pending& p) -> OMError {
+    if (!writing_started_) startWriting();
+    const TrackState& st = states_[static_cast<size_t>(p.track)];
+
+    // Decode times may start before zero where presentation times do not.
+    int64_t order = std::max<int64_t>(p.order_ns + start_shift_ns_, 0);
+    if (order < static_cast<int64_t>(last_fed_ns_)) {
+      // Only a packet that came after the queue had moved on without its track.
+      if (!warned_late_) {
+        log(OM_CATEGORY_MUXER, OM_LEVEL_WARNING, "Matroska muxer: packet arrived too late, its time moves up");
+        warned_late_ = true;
+      }
+      order = static_cast<int64_t>(last_fed_ns_);
+    }
+    const auto fed = static_cast<uint64_t>(order);
+    last_fed_ns_ = fed;
+    const uint64_t scale = timecodeScale();
+    uint64_t shown = fed;
+
+    bool added = false;
+    if (st.type == OM_MEDIA_SUBTITLE) {
+      added = segment_->AddMetadata(p.data.data(), p.data.size(), st.number, fed,
+                                    static_cast<uint64_t>(std::max<int64_t>(p.duration_ns, 0)));
+    } else {
+      added = segment_->AddFrame(p.data.data(), p.data.size(), st.number, fed, p.keyframe);
+    }
+    if (added && st.type == OM_MEDIA_VIDEO) {
+      // libwebm went by the decode time; the block's own is the presentation time.
+      shown = static_cast<uint64_t>(std::max<int64_t>(p.pts_ns + start_shift_ns_, 0));
+      const int64_t delta = static_cast<int64_t>(shown / scale) - static_cast<int64_t>(fed / scale);
+      if (delta != 0 && !setBlockTime(p, delta)) {
+        log(OM_CATEGORY_MUXER, OM_LEVEL_ERROR, "Matroska muxer: cannot give a frame its presentation time");
+        return OM_FORMAT_MUXING_FAILED;
+      }
+      if (p.keyframe) cue_times_.emplace(std::pair {st.number, fed / scale}, shown / scale);
+    }
+    if (!added || !mkv_writer_->flush()) {
       log(OM_CATEGORY_MUXER, OM_LEVEL_ERROR, "Failed to add frame to Matroska segment");
       return OM_FORMAT_MUXING_FAILED;
     }
-
-    writing_started_ = true;
+    end_ns_ = std::max(end_ns_, shown + static_cast<uint64_t>(std::max<int64_t>(p.duration_ns, 0)));
     return OM_SUCCESS;
   }
 
-private:
+  // A video frame is the last thing libwebm writes when it takes one, as a SimpleBlock: its
+  // timecode, flags and then the frame, so the timecode sits just before the frame's bytes.
+  auto setBlockTime(const Pending& p, int64_t delta) -> bool {
+    const std::span<uint8_t> held = mkv_writer_->held();
+    const size_t size = p.data.size();
+    if (held.size() < size + 3) return false;
+    const size_t at = held.size() - size - 3;
+    if (!std::equal(p.data.begin(), p.data.end(), held.begin() + static_cast<ptrdiff_t>(at + 3))) return false;
+    if (((held[at + 2] & 0x80) != 0) != p.keyframe) return false;
+    const int64_t relative = static_cast<int16_t>(held[at] << 8 | held[at + 1]) + delta;
+    if (relative < std::numeric_limits<int16_t>::min() || relative > std::numeric_limits<int16_t>::max()) return false;
+    const auto value = static_cast<uint16_t>(static_cast<int16_t>(relative));
+    held[at] = static_cast<uint8_t>(value >> 8);
+    held[at + 1] = static_cast<uint8_t>(value);
+    return true;
+  }
+
+  // A cue's text as the track's Matroska codec carries it; nullopt for none at all.
+  auto subtitleText(TrackState& st, std::span<const uint8_t> bytes) -> std::optional<std::string> {
+    std::string text;
+    if (st.codec == OM_CODEC_MOV_TEXT) {
+      text = tx3gText(bytes);
+    } else if (st.codec == OM_CODEC_WEBVTT) {
+      text = wvttText(bytes).value_or(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    } else {
+      text.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+      if (st.codec == OM_CODEC_ASS || st.codec == OM_CODEC_SSA) text = assBlockText(text, st.read_order++);
+    }
+    if (text.empty()) return std::nullopt;
+    return text;
+  }
+
   // Tags, the creation date and chapters, for the header the first frame writes.
   void describeHeader() {
     if (header_described_) return;
@@ -1805,7 +2344,8 @@ private:
       if (!value) continue;
       const std::string text = value->toString();
       if (text.empty()) continue;
-      if (!tag) tag = segment_->AddTag();
+      if (!tag && !chapters_.empty()) trailing_tags_ = std::make_unique<mkvmuxer::Tags>();
+      if (!tag) tag = trailing_tags_ ? trailing_tags_->AddTag() : segment_->AddTag();
       if (tag) tag->add_simple_tag(entry.name, text.c_str());
     }
 
@@ -1948,6 +2488,36 @@ private:
     }
 
     return track_number;
+  }
+
+  auto addSubtitleTrack(const Track& track) -> uint64_t {
+    const OMCodecId codec = track.format.codec_id;
+    const char* codec_id = nullptr;
+    switch (codec) {
+      case OM_CODEC_SUBRIP:
+      case OM_CODEC_MOV_TEXT: codec_id = "S_TEXT/UTF8"; break;
+      case OM_CODEC_ASS: codec_id = "S_TEXT/ASS"; break;
+      case OM_CODEC_SSA: codec_id = track.extradata.empty() ? "S_TEXT/ASS" : "S_TEXT/SSA"; break;
+      case OM_CODEC_WEBVTT: codec_id = "S_TEXT/WEBVTT"; break;
+      default:
+        log(OM_CATEGORY_MUXER, OM_LEVEL_ERROR, "Matroska muxer: only text subtitles (SubRip, 3GPP text, ASS, WebVTT) go in");
+        return 0;
+    }
+
+    mkvmuxer::Track* subtitle_track = segment_->AddTrack(0);
+    if (!subtitle_track) return 0;
+    subtitle_track->set_type(MKV_TRACK_TYPE_SUBTITLE);
+    subtitle_track->set_codec_id(codec_id);
+    if (codec == OM_CODEC_ASS || codec == OM_CODEC_SSA) {
+      // The script header: styles and the events' format, without which no event can be read.
+      if (!track.extradata.empty()) {
+        subtitle_track->SetCodecPrivate(track.extradata.data(), track.extradata.size());
+      } else {
+        subtitle_track->SetCodecPrivate(reinterpret_cast<const uint8_t*>(DEFAULT_ASS_HEADER.data()),
+                                        DEFAULT_ASS_HEADER.size());
+      }
+    }
+    return subtitle_track->number();
   }
 
   auto addAudioTrack(const Track& track) -> uint64_t {

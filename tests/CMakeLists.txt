@@ -22,3 +22,7 @@ add_test(NAME image_decoders COMMAND image_decoders ${CMAKE_CURRENT_SOURCE_DIR}/
 add_executable(bmff_muxer bmff_muxer.cpp)
 target_link_libraries(bmff_muxer PRIVATE OpenMedia::OpenMedia)
 add_test(NAME bmff_muxer COMMAND bmff_muxer ${CMAKE_CURRENT_SOURCE_DIR}/data)
+
+add_executable(matroska_muxer matroska_muxer.cpp)
+target_link_libraries(matroska_muxer PRIVATE OpenMedia::OpenMedia)
+add_test(NAME matroska_muxer COMMAND matroska_muxer ${CMAKE_CURRENT_SOURCE_DIR}/data)
