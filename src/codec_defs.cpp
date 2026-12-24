@@ -30,6 +30,8 @@ auto getCodecMeta(OMCodecId codec_id) -> CodecMeta {
     case OM_CODEC_PCM_S32LE: return {"PCM S32LE", "PCM Signed 32-bit Little-Endian", OM_MEDIA_AUDIO};
     case OM_CODEC_PCM_S16BE: return {"PCM S16BE", "PCM Signed 16-bit Big-Endian", OM_MEDIA_AUDIO};
     case OM_CODEC_PCM_S32BE: return {"PCM S32BE", "PCM Signed 32-bit Big-Endian", OM_MEDIA_AUDIO};
+    case OM_CODEC_PCM_S24LE: return {"PCM S24LE", "PCM Signed 24-bit Little-Endian", OM_MEDIA_AUDIO};
+    case OM_CODEC_PCM_S24BE: return {"PCM S24BE", "PCM Signed 24-bit Big-Endian", OM_MEDIA_AUDIO};
     case OM_CODEC_PCM_F32LE: return {"PCM F32LE", "PCM Float 32-bit Little-Endian", OM_MEDIA_AUDIO};
     case OM_CODEC_PCM_F64LE: return {"PCM F64LE", "PCM Float 64-bit Little-Endian", OM_MEDIA_AUDIO};
     case OM_CODEC_FLAC: return {"FLAC", "Free Lossless Audio Codec", OM_MEDIA_AUDIO};
@@ -164,6 +166,18 @@ auto profileToString(OMCodecId codec, OMProfile profile) -> std::string_view {
         case OM_PROFILE_PRORES_HQ: return "422 HQ";
         case OM_PROFILE_PRORES_4444: return "4444";
         case OM_PROFILE_PRORES_XQ: return "4444 XQ";
+        default: break;
+      }
+      break;
+
+    case OM_CODEC_VC3:
+      switch (profile) {
+        case OM_PROFILE_DNXHD: return "DNxHD";
+        case OM_PROFILE_DNXHR_LB: return "DNxHR LB";
+        case OM_PROFILE_DNXHR_SQ: return "DNxHR SQ";
+        case OM_PROFILE_DNXHR_HQ: return "DNxHR HQ";
+        case OM_PROFILE_DNXHR_HQX: return "DNxHR HQX";
+        case OM_PROFILE_DNXHR_444: return "DNxHR 444";
         default: break;
       }
       break;

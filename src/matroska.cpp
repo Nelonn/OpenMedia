@@ -31,6 +31,7 @@
 #include <util/date_time.hpp>
 #include <util/demuxer_base.hpp>
 #include <util/io_util.hpp>
+#include <util/language.hpp>
 #include <util/loudness_tags.hpp>
 #include <vector>
 
@@ -108,6 +109,38 @@ static auto nextEbmlElement(std::span<const uint8_t> data, size_t& pos) -> std::
   const size_t end = payload + static_cast<size_t>(*size);
   pos = end;
   return EbmlElementView {.id = *id, .size = *size, .payload = payload, .end = end};
+}
+
+// The sample size of a PCM codec id, 0 for anything else.
+static auto pcmBits(OMCodecId codec) -> uint32_t {
+  switch (codec) {
+    case OM_CODEC_PCM_U8: return 8;
+    case OM_CODEC_PCM_S16LE:
+    case OM_CODEC_PCM_S16BE: return 16;
+    case OM_CODEC_PCM_S24LE:
+    case OM_CODEC_PCM_S24BE: return 24;
+    case OM_CODEC_PCM_S32LE:
+    case OM_CODEC_PCM_S32BE:
+    case OM_CODEC_PCM_F32LE: return 32;
+    case OM_CODEC_PCM_F64LE: return 64;
+    default: return 0;
+  }
+}
+
+// A_PCM/INT/LIT, A_PCM/INT/BIG and A_PCM/FLOAT/IEEE come in as S16LE, S16BE and F32LE; the
+// sample size is BitDepth's. 8-bit integer PCM is unsigned, as in WAV.
+static auto pcmCodecOfDepth(OMCodecId codec, uint32_t bits) -> OMCodecId {
+  if (codec == OM_CODEC_PCM_S16LE || codec == OM_CODEC_PCM_S16BE) {
+    const bool big = codec == OM_CODEC_PCM_S16BE;
+    switch (bits) {
+      case 8: return OM_CODEC_PCM_U8;
+      case 24: return big ? OM_CODEC_PCM_S24BE : OM_CODEC_PCM_S24LE;
+      case 32: return big ? OM_CODEC_PCM_S32BE : OM_CODEC_PCM_S32LE;
+      default: return codec;
+    }
+  }
+  if (codec == OM_CODEC_PCM_F32LE && bits == 64) return OM_CODEC_PCM_F64LE;
+  return codec;
 }
 
 // How many samples an audio frame decodes to, from what its codec states or always uses; 0 when
@@ -966,6 +999,8 @@ private:
         track.format.audio.sample_rate = static_cast<uint32_t>(at->GetSamplingRate());
         track.format.audio.channels = static_cast<uint32_t>(at->GetChannels());
         track.format.audio.bit_depth = static_cast<uint32_t>(at->GetBitDepth());
+        // The PCM codec ids name one sample size; Matroska's take it from BitDepth.
+        track.format.codec_id = pcmCodecOfDepth(track.format.codec_id, track.format.audio.bit_depth);
 
         size_t cp_size = 0;
         const unsigned char* cp = t->GetCodecPrivate(cp_size);
@@ -1459,7 +1494,11 @@ private:
     const char* language = parser_track->GetLanguage();
     const std::string_view language_view =
         (language && *language) ? std::string_view(language) : std::string_view("eng");
-    if (language_view != "und") track.metadata.setString(LANGUAGE, language_view);
+    if (language_view != "und") {
+      // As MP4 has it: ISO 639-2/T ("deu" for Matroska's "ger").
+      const auto terminology = iso639T(language_view);
+      track.metadata.setString(LANGUAGE, terminology ? std::string_view(*terminology) : language_view);
+    }
 
     // FlagDefault is 1 unless the file says otherwise; FlagForced is 0.
     bool flag_default = true;
@@ -1564,6 +1603,7 @@ private:
     if (strcmp(id, "A_ALAC") == 0) return OM_CODEC_ALAC;
     if (strcmp(id, "A_PCM/INT/LIT") == 0) return OM_CODEC_PCM_S16LE;
     if (strcmp(id, "A_PCM/INT/BIG") == 0) return OM_CODEC_PCM_S16BE;
+    if (strcmp(id, "A_PCM/FLOAT/IEEE") == 0) return OM_CODEC_PCM_F32LE;
     if (strcmp(id, "A_AC3") == 0) return OM_CODEC_AC3;
     if (strcmp(id, "A_EAC3") == 0) return OM_CODEC_EAC3;
     if (strcmp(id, "A_TRUEHD") == 0) return OM_CODEC_TRUEHD;
@@ -2086,6 +2126,7 @@ public:
       log(OM_CATEGORY_MUXER, OM_LEVEL_ERROR, "Failed to add track to Matroska segment");
       return -1;
     }
+    nameTrack(segment_->GetTrackByNumber(track_number), track);
 
     const int32_t track_index = next_track_index_++;
 
@@ -2528,6 +2569,17 @@ private:
     if (any && colour.Valid()) video_track->SetColour(colour);
   }
 
+  // Name and Language. A track without a language is written "und": left out, Matroska reads it
+  // as English.
+  static void nameTrack(mkvmuxer::Track* out, const Track& track) {
+    if (!out) return;
+    if (const std::string title = track.metadata.getString(TITLE); !title.empty()) {
+      out->set_name(title.c_str());
+    }
+    const auto language = iso639B(track.metadata.getString(LANGUAGE));
+    out->set_language(language ? language->c_str() : "und");
+  }
+
   auto addVideoTrack(const Track& track) -> uint64_t {
     const uint64_t track_number = segment_->AddVideoTrack(
         track.format.video.width, track.format.video.height, 0);
@@ -2621,12 +2673,18 @@ private:
       return 0;
     }
 
-    const char* codec_id = omCodecToMkvCodec(track.format.codec_id, track.format.profile);
+    // PCM's BitDepth is what tells its sample size, so it comes from the codec; S16 with a
+    // depth of 24 or 32 beside it, as callers wrote deeper PCM before there were codec ids for
+    // it, is taken as that depth.
+    const OMCodecId codec = pcmCodecOfDepth(track.format.codec_id, track.format.audio.bit_depth);
+    const char* codec_id = omCodecToMkvCodec(codec, track.format.profile);
     if (codec_id) {
       audio_track->set_codec_id(codec_id);
     }
 
-    if (track.format.audio.bit_depth > 0) {
+    if (const uint32_t pcm_bits = pcmBits(codec)) {
+      audio_track->set_bit_depth(pcm_bits);
+    } else if (track.format.audio.bit_depth > 0) {
       audio_track->set_bit_depth(track.format.audio.bit_depth);
     }
 
@@ -2669,10 +2727,18 @@ private:
         return "A_FLAC";
       case OM_CODEC_ALAC:
         return "A_ALAC";
+      case OM_CODEC_PCM_U8:
       case OM_CODEC_PCM_S16LE:
-      case OM_CODEC_PCM_S16BE:
-      case OM_CODEC_PCM_F32LE:
+      case OM_CODEC_PCM_S24LE:
+      case OM_CODEC_PCM_S32LE:
         return "A_PCM/INT/LIT";
+      case OM_CODEC_PCM_S16BE:
+      case OM_CODEC_PCM_S24BE:
+      case OM_CODEC_PCM_S32BE:
+        return "A_PCM/INT/BIG";
+      case OM_CODEC_PCM_F32LE:
+      case OM_CODEC_PCM_F64LE:
+        return "A_PCM/FLOAT/IEEE";
       case OM_CODEC_AC3:
         return "A_AC3";
       case OM_CODEC_EAC3:

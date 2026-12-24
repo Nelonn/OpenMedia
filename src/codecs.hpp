@@ -8,6 +8,10 @@ namespace openmedia {
 extern const CodecDescriptor CODEC_PCM_U8;
 extern const CodecDescriptor CODEC_PCM_S16LE;
 extern const CodecDescriptor CODEC_PCM_S32LE;
+extern const CodecDescriptor CODEC_PCM_S16BE;
+extern const CodecDescriptor CODEC_PCM_S24LE;
+extern const CodecDescriptor CODEC_PCM_S24BE;
+extern const CodecDescriptor CODEC_PCM_S32BE;
 extern const CodecDescriptor CODEC_PCM_F32LE;
 extern const CodecDescriptor CODEC_PCM_F64LE;
 extern const CodecDescriptor CODEC_ALAC;

@@ -292,12 +292,7 @@ private:
         track.format.type = OM_MEDIA_IMAGE;
       }
 
-      if (stream->codecpar->profile >= 0) {
-        track.format.profile = static_cast<OMProfile>(stream->codecpar->profile);
-        if (track.format.codec_id == OM_CODEC_AAC) {
-          track.format.profile++;
-        }
-      }
+      track.format.profile = avProfileToOmProfile(track.format.codec_id, stream->codecpar->profile);
       if (stream->codecpar->level >= 0) {
         track.format.level = stream->codecpar->level;
       }
@@ -404,6 +399,7 @@ static auto omCodecIdToAvCodecId(OMCodecId codec_id) -> AVCodecID {
     case OM_CODEC_AV1: return AV_CODEC_ID_AV1;
     case OM_CODEC_MPEG4: return AV_CODEC_ID_MPEG4;
     case OM_CODEC_PRORES: return AV_CODEC_ID_PRORES;
+    case OM_CODEC_VC3: return AV_CODEC_ID_DNXHD;
     case OM_CODEC_AAC: return AV_CODEC_ID_AAC;
     case OM_CODEC_MP3: return AV_CODEC_ID_MP3;
     case OM_CODEC_OPUS: return AV_CODEC_ID_OPUS;
@@ -411,6 +407,8 @@ static auto omCodecIdToAvCodecId(OMCodecId codec_id) -> AVCodecID {
     case OM_CODEC_FLAC: return AV_CODEC_ID_FLAC;
     case OM_CODEC_PCM_S16LE: return AV_CODEC_ID_PCM_S16LE;
     case OM_CODEC_PCM_S32LE: return AV_CODEC_ID_PCM_S32LE;
+    case OM_CODEC_PCM_S24LE: return AV_CODEC_ID_PCM_S24LE;
+    case OM_CODEC_PCM_S24BE: return AV_CODEC_ID_PCM_S24BE;
     case OM_CODEC_AC3: return AV_CODEC_ID_AC3;
     case OM_CODEC_EAC3: return AV_CODEC_ID_EAC3;
     case OM_CODEC_TRUEHD: return AV_CODEC_ID_TRUEHD;
@@ -540,7 +538,7 @@ public:
     AVCodecParameters* codecpar = stream->codecpar;
     codecpar->codec_type = omMediaTypeToAvMediaType(track.format.type);
     codecpar->codec_id = codec_id;
-    codecpar->profile = track.format.profile;
+    codecpar->profile = omProfileToAvProfile(track.format.codec_id, track.format.profile);
     codecpar->level = track.format.level;
     codecpar->bit_rate = track.bitrate;
 

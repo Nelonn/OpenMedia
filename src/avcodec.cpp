@@ -85,6 +85,19 @@ void AVDeleter<::AVCodecParserContext>::operator()(::AVCodecParserContext* ptr) 
   if (ptr) LibAVCodec::getInstance().av_parser_close(ptr);
 }
 
+// The QuickTime four-CC of a ProRes profile, as FFmpeg keeps it in codec_tag; 0 when not stated.
+static auto proresCodecTag(OMProfile profile) -> unsigned {
+  switch (profile) {
+    case OM_PROFILE_PRORES_PROXY: return MKTAG('a', 'p', 'c', 'o');
+    case OM_PROFILE_PRORES_LT: return MKTAG('a', 'p', 'c', 's');
+    case OM_PROFILE_PRORES_STANDARD: return MKTAG('a', 'p', 'c', 'n');
+    case OM_PROFILE_PRORES_HQ: return MKTAG('a', 'p', 'c', 'h');
+    case OM_PROFILE_PRORES_4444: return MKTAG('a', 'p', '4', 'h');
+    case OM_PROFILE_PRORES_XQ: return MKTAG('a', 'p', '4', 'x');
+    default: return 0;
+  }
+}
+
 class FFmpegDecoder final : public Decoder {
 public:
   explicit FFmpegDecoder(const AVCodec* codec)
@@ -133,6 +146,11 @@ public:
           }
           codec_ctx_->coded_width = options.format.video.width;
           codec_ctx_->coded_height = options.format.video.height;
+          // FFmpeg's ProRes decoder works at 12 bits only for the 4444 four-CCs it is given; without
+          // one it decodes everything at 10.
+          if (options.format.codec_id == OM_CODEC_PRORES) {
+            codec_ctx_->codec_tag = proresCodecTag(options.format.profile);
+          }
         }
 
         if (!options.extradata.empty()) {
@@ -452,6 +470,19 @@ public:
       codec_ctx_->ch_layout.nb_channels = static_cast<int>(options.audio_format.channels);
       codec_ctx_->time_base.num = 1;
       codec_ctx_->time_base.den = codec_ctx_->sample_rate;
+    }
+
+    // The profile asked for. prores_ks and dnxhd take it as their own "profile" option (DNxHR is
+    // only written when told dnxhr_lb .. dnxhr_444); prores_aw, libfdk_aac and others read the
+    // context's. Encoders whose own option is a name (libx264's "high") refuse the number and
+    // keep reading the context.
+    if (const int profile = omProfileToAvProfile(options.format.codec_id, options.format.profile);
+        profile != omProfileToAvProfile(options.format.codec_id, OM_PROFILE_NONE)) {
+      codec_ctx_->profile = profile;
+      // Only an encoder with a priv_class has an AVClass at the head of priv_data to set it on.
+      if (codec->priv_class && codec_ctx_->priv_data) {
+        util_loader.av_opt_set_int(codec_ctx_->priv_data, "profile", profile, 0);
+      }
     }
 
     auto apply_rc = [&](const RateControlParams& rc) {

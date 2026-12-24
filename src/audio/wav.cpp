@@ -16,13 +16,13 @@ auto writeExact(OutputStream& output, std::span<const uint8_t> data) -> bool {
   return output.write(data) == data.size();
 }
 
+// The codec's sample size: the packets are written as they come, so a bit depth beside it (24 on
+// S32LE) cannot change how they are laid out.
 auto wavBitsPerSample(const Track& track) -> uint16_t {
-  if (track.format.audio.bit_depth != 0) {
-    return static_cast<uint16_t>(track.format.audio.bit_depth);
-  }
   switch (track.format.codec_id) {
     case OM_CODEC_PCM_U8: return 8;
     case OM_CODEC_PCM_S16LE: return 16;
+    case OM_CODEC_PCM_S24LE: return 24;
     case OM_CODEC_PCM_S32LE: return 32;
     case OM_CODEC_PCM_F32LE: return 32;
     case OM_CODEC_PCM_F64LE: return 64;
@@ -37,6 +37,7 @@ auto wavFormatTag(OMCodecId codec_id) -> uint16_t {
       return 3;
     case OM_CODEC_PCM_U8:
     case OM_CODEC_PCM_S16LE:
+    case OM_CODEC_PCM_S24LE:
     case OM_CODEC_PCM_S32LE:
       return 1;
     default:
@@ -344,7 +345,9 @@ public:
         track.format.codec_id = OM_CODEC_PCM_U8;
       } else if (bits_per_sample_ == 16) {
         track.format.codec_id = OM_CODEC_PCM_S16LE;
-      } else if (bits_per_sample_ == 24 || bits_per_sample_ == 32) {
+      } else if (bits_per_sample_ == 24) {
+        track.format.codec_id = OM_CODEC_PCM_S24LE;
+      } else if (bits_per_sample_ == 32) {
         track.format.codec_id = OM_CODEC_PCM_S32LE;
       } else {
         return OM_FORMAT_PARSE_FAILED;
@@ -353,6 +356,7 @@ public:
       return OM_FORMAT_PARSE_FAILED;
     }
 
+    track.format.audio.bit_depth = bits_per_sample_;
     track.time_base = {1, static_cast<int>(sample_rate)};
     track.duration = data_size_ / (channels * (bits_per_sample_ / 8));
     track.metadata = metadata_;
@@ -374,7 +378,10 @@ public:
     int64_t end_pos = data_offset_ + static_cast<int64_t>(data_size_);
     if (current_pos >= end_pos) return Err(OM_FORMAT_END_OF_FILE);
 
+    // Whole sample frames only: 24-bit stereo does not divide 4096.
+    const size_t frame_bytes = static_cast<size_t>(tracks_[0].format.audio.channels) * (bits_per_sample_ / 8);
     size_t to_read = std::min<size_t>(4096, static_cast<size_t>(end_pos - current_pos));
+    if (frame_bytes > 0 && to_read >= frame_bytes) to_read -= to_read % frame_bytes;
     if (to_read == 0) {
       return Err(OM_FORMAT_PARSE_FAILED);
     }
@@ -409,7 +416,7 @@ public:
       // timestamp is already in track time base (samples)
       frame_index = timestamp;
     }
-    int64_t block_align = fmt.channels * (bits_per_sample_ == 24 ? (32 / 8) : (bits_per_sample_ / 8));
+    int64_t block_align = fmt.channels * (bits_per_sample_ / 8);
     int64_t byte_offset = frame_index * block_align;
     return input_->seek(data_offset_ + byte_offset, Whence::BEG) ? OM_SUCCESS : OM_IO_SEEK_FAILED;
   }

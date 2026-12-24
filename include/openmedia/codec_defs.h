@@ -41,6 +41,10 @@ OM_ENUM(OMCodecId, uint32_t) {
   OM_CODEC_PCM_S32LE = OM_MAGIC('s32l'),
   OM_CODEC_PCM_S16BE = OM_MAGIC('s16b'),
   OM_CODEC_PCM_S32BE = OM_MAGIC('s32b'),
+  // Packed 24-bit: three bytes a sample. Decoded to OM_SAMPLE_S32 (the sample in the top 24
+  // bits), and encoded from it.
+  OM_CODEC_PCM_S24LE = OM_MAGIC('s24l'),
+  OM_CODEC_PCM_S24BE = OM_MAGIC('s24b'),
   OM_CODEC_PCM_F32LE = OM_MAGIC('f32l'),
   OM_CODEC_PCM_F64LE = OM_MAGIC('f64l'),
   OM_CODEC_FLAC = OM_MAGIC('fLaC'),
@@ -152,13 +156,24 @@ OM_ENUM(OMProfile, uint32_t) {
   OM_PROFILE_AV1_HIGH = 1,
   OM_PROFILE_AV1_PROFESSIONAL = 2,
 
-  // Apple ProRes
-  OM_PROFILE_PRORES_PROXY = 0,
-  OM_PROFILE_PRORES_LT = 1,
-  OM_PROFILE_PRORES_STANDARD = 2,
-  OM_PROFILE_PRORES_HQ = 3,
-  OM_PROFILE_PRORES_4444 = 4,
-  OM_PROFILE_PRORES_XQ = 5,
+  // Apple ProRes. Counted from 1: 0 is OM_PROFILE_NONE, which leaves the choice to the encoder
+  // (422 or 4444 by the pictures' chroma), and Proxy must not be taken for it.
+  OM_PROFILE_PRORES_PROXY = 1,
+  OM_PROFILE_PRORES_LT = 2,
+  OM_PROFILE_PRORES_STANDARD = 3,
+  OM_PROFILE_PRORES_HQ = 4,
+  OM_PROFILE_PRORES_4444 = 5,
+  OM_PROFILE_PRORES_XQ = 6,
+
+  // Avid DNxHD / DNxHR (SMPTE VC-3), from 1 for the same reason. DNxHD is the fixed-resolution
+  // family (1080 and 720 lines at set bit rates); DNxHR is any resolution: LB, SQ and HQ take
+  // 8-bit 4:2:2, HQX 10-bit 4:2:2, 444 10-bit 4:4:4.
+  OM_PROFILE_DNXHD = 1,
+  OM_PROFILE_DNXHR_LB = 2,
+  OM_PROFILE_DNXHR_SQ = 3,
+  OM_PROFILE_DNXHR_HQ = 4,
+  OM_PROFILE_DNXHR_HQX = 5,
+  OM_PROFILE_DNXHR_444 = 6,
 
   // AAC
   OM_PROFILE_AAC_MAIN = 1,

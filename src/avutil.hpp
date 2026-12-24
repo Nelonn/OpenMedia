@@ -51,6 +51,7 @@ public:
   PFN<const char*(AVPixelFormat)> av_get_pix_fmt_name = nullptr;
   PFN<const char*(AVSampleFormat)> av_get_sample_fmt_name = nullptr;
   PFN<int(AVDictionary**, const char*, const char*, int)> av_dict_set = nullptr;
+  PFN<int(void*, const char*, int64_t, int)> av_opt_set_int = nullptr;
   PFN<void(AVDictionary**)> av_dict_free = nullptr;
   PFN<const char*(AVMediaType)> av_get_media_type_string = nullptr;
   PFN<void(void (*)(void*, int, const char*, va_list))> av_log_set_callback = nullptr;
@@ -83,6 +84,12 @@ auto omColorPrimariesToAvPrimaries(OMColorPrimaries om_pri) -> AVColorPrimaries;
 auto omSampleFormatToAvSampleFormat(OMSampleFormat om_fmt) -> AVSampleFormat;
 
 auto av_make_q(int num, int den) -> AVRational;
+
+// OMProfile <-> FFmpeg's profile numbers, which differ for ProRes and DNxHD (counted from 0 there),
+// AAC (the object type less one) and the H.265 range extensions (one RExt profile there).
+// OM_PROFILE_NONE is AV_PROFILE_UNKNOWN.
+auto omProfileToAvProfile(OMCodecId codec, OMProfile profile) -> int;
+auto avProfileToOmProfile(OMCodecId codec, int profile) -> OMProfile;
 
 template<typename T>
 struct AVDeleter {
@@ -118,6 +125,7 @@ inline auto avCodecIdToOmCodecId(AVCodecID id) -> OMCodecId {
     case AV_CODEC_ID_AV1: return OM_CODEC_AV1;
     case AV_CODEC_ID_MPEG4: return OM_CODEC_MPEG4;
     case AV_CODEC_ID_PRORES: return OM_CODEC_PRORES;
+    case AV_CODEC_ID_DNXHD: return OM_CODEC_VC3;
     case AV_CODEC_ID_AAC: return OM_CODEC_AAC;
     case AV_CODEC_ID_MP3: return OM_CODEC_MP3;
     case AV_CODEC_ID_OPUS: return OM_CODEC_OPUS;
@@ -125,6 +133,8 @@ inline auto avCodecIdToOmCodecId(AVCodecID id) -> OMCodecId {
     case AV_CODEC_ID_FLAC: return OM_CODEC_FLAC;
     case AV_CODEC_ID_PCM_S16LE: return OM_CODEC_PCM_S16LE;
     case AV_CODEC_ID_PCM_F32LE: return OM_CODEC_PCM_F32LE;
+    case AV_CODEC_ID_PCM_S24LE: return OM_CODEC_PCM_S24LE;
+    case AV_CODEC_ID_PCM_S24BE: return OM_CODEC_PCM_S24BE;
     case AV_CODEC_ID_ALAC: return OM_CODEC_ALAC;
     case AV_CODEC_ID_DTS: return OM_CODEC_DTS;
     case AV_CODEC_ID_AC3: return OM_CODEC_AC3;

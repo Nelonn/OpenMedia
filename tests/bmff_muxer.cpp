@@ -1,7 +1,7 @@
 // The ISO BMFF muxer, checked by reading what it writes back through the library's own
 // demuxers: every packet's bytes and timing, gapless trimming, tags, chapters and the encryption
-// records, for progressive, fast-start and fragmented files alike. Also the chapters of the
-// Matroska muxer.
+// records, for progressive, fast-start and fragmented files alike; Opus's OpusHead through dOps,
+// 24-bit PCM, and the ProRes profiles' four-CCs. Also the chapters of the Matroska muxer.
 //
 // It uses the clips in tests/data, made as their own tests say:
 //   loudness_tags.m4a        AAC with 1024 frames of priming and a trimmed end, and tags
@@ -294,6 +294,12 @@ void opusFromOgg(const FormatRegistry& formats, const std::string& dir) {
   const int64_t pre_skip = trackInt(*source, ENCODER_DELAY);
   expectEqual("opus source: pre-skip", pre_skip, 312);
   expectSamePackets(*source, *out, "opus", 2, pre_skip * 1'000'000 / 48'000);
+  // dOps comes back as the OpusHead it was made from, which is what the Opus decoder takes.
+  // (Ogg hands its OpusHead over as the first packet.)
+  const auto& head_in = source->packets.at(0).bytes;
+  const auto& head_out = out->demuxer->tracks().at(0).extradata;
+  if (head_out.size() < 19 || std::memcmp(head_out.data(), "OpusHead", 8) != 0) fail("opus: extradata is not an OpusHead");
+  if (!std::ranges::equal(head_in, head_out)) fail("opus: OpusHead changed on the way through dOps");
 }
 
 // Encryption records the muxer only carries: made-up IVs on clear AAC, read back as written.
@@ -349,6 +355,93 @@ void matroskaChapters(const FormatRegistry& formats, const std::string& dir) {
 
 } // namespace
 
+// One track of made-up packets through a muxer, read back.
+auto muxPackets(const FormatRegistry& formats, OMContainerId container, const Dictionary& options, const Track& track,
+                const std::vector<std::vector<uint8_t>>& payloads, int64_t duration, const std::string& name)
+    -> std::optional<Media> {
+  std::vector<uint8_t> out;
+  auto muxer = formats.createEncoder(container);
+  if (!muxer || muxer->setOptions(options) != OM_SUCCESS || muxer->open(std::make_unique<MemoryOutput>(out, true)) != OM_SUCCESS) {
+    fail(name + ": does not open for writing");
+    return std::nullopt;
+  }
+  const int32_t index = muxer->addTrack(track);
+  if (index < 0) {
+    fail(name + ": track refused");
+    return std::nullopt;
+  }
+  int64_t at = 0;
+  for (const auto& bytes : payloads) {
+    Packet packet;
+    packet.allocate(bytes.size());
+    std::memcpy(packet.bytes.data(), bytes.data(), bytes.size());
+    packet.stream_index = index;
+    packet.pts = packet.dts = at;
+    packet.duration = duration;
+    packet.is_keyframe = true;
+    at += duration;
+    if (muxer->writePacket(packet) != OM_SUCCESS) {
+      fail(name + ": packet refused");
+      return std::nullopt;
+    }
+  }
+  if (muxer->finalize() != OM_SUCCESS) {
+    fail(name + ": finalize failed");
+    return std::nullopt;
+  }
+  return demux(formats, container, std::move(out), name);
+}
+
+// Packed 24-bit PCM, either byte order: QuickTime `in24` (with `enda` for little-endian) and ISO
+// `ipcm`, read back as the same codec and the same bytes.
+void pcm24(const FormatRegistry& formats) {
+  std::vector<std::vector<uint8_t>> payloads;
+  for (int p = 0; p < 4; ++p) {
+    std::vector<uint8_t> bytes(256 * 2 * 3);
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<uint8_t>(i * 37 + p * 11);
+    payloads.push_back(std::move(bytes));
+  }
+  for (const OMCodecId codec : {OM_CODEC_PCM_S24LE, OM_CODEC_PCM_S24BE}) {
+    for (const std::string_view brand : {"", "mp4"}) {
+      const std::string name = std::string("pcm24 ") + (codec == OM_CODEC_PCM_S24LE ? "le" : "be") + (brand.empty() ? " mov" : " iso");
+      Track track;
+      track.format.type = OM_MEDIA_AUDIO;
+      track.format.codec_id = codec;
+      track.format.audio = {.sample_rate = 48000, .channels = 2, .bit_depth = 24};
+      track.time_base = {1, 48000};
+      Dictionary options;
+      if (!brand.empty()) options.setString(muxer_option::MP4_BRAND, brand);
+      const auto media = muxPackets(formats, OM_CONTAINER_MP4, options, track, payloads, 256, name);
+      if (!media) continue;
+      const Track& read = media->demuxer->tracks().at(0);
+      if (read.format.codec_id != codec) fail(name + ": read back as another codec");
+      expectEqual(name + ": bit depth", read.format.audio.bit_depth, 24);
+      std::vector<uint8_t> want, got;
+      for (const auto& bytes : payloads) want.insert(want.end(), bytes.begin(), bytes.end());
+      for (const Packet& packet : media->packets) got.insert(got.end(), packet.bytes.begin(), packet.bytes.end());
+      if (want != got) fail(name + ": samples changed");
+    }
+  }
+}
+
+// ProRes Proxy is a profile of its own (`apco`), not "not stated" (`apcn`).
+void proresProfiles(const FormatRegistry& formats) {
+  for (const OMProfile profile : {OM_PROFILE_PRORES_PROXY, OM_PROFILE_PRORES_LT, OM_PROFILE_PRORES_XQ}) {
+    const std::string name = "prores profile " + std::to_string(profile);
+    Track track;
+    track.format.type = OM_MEDIA_VIDEO;
+    track.format.codec_id = OM_CODEC_PRORES;
+    track.format.profile = profile;
+    track.format.video.width = 1920;
+    track.format.video.height = 1080;
+    track.format.video.framerate = {24, 1};
+    track.time_base = {1, 24};
+    const auto media = muxPackets(formats, OM_CONTAINER_MOV, {}, track, {std::vector<uint8_t>(64, 0x5A)}, 1, name);
+    if (!media) continue;
+    expectEqual(name + ": read back", media->demuxer->tracks().at(0).format.profile, profile);
+  }
+}
+
 auto main(int argc, char** argv) -> int {
   if (argc < 2) {
     std::fprintf(stderr, "usage: %s <tests/data>\n", argv[0]);
@@ -363,6 +456,8 @@ auto main(int argc, char** argv) -> int {
   opusFromOgg(formats, dir);
   commonEncryption(formats, dir);
   matroskaChapters(formats, dir);
+  pcm24(formats);
+  proresProfiles(formats);
 
   if (failures) {
     std::fprintf(stderr, "%d failure(s)\n", failures);

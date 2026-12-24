@@ -18,6 +18,7 @@
 #include <openmedia/muxer_options.hpp>
 #include <util/color_codes.hpp>
 #include <util/io_util.hpp>
+#include <util/language.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -519,26 +520,10 @@ struct SegmentRef {
 // ==== Small helpers ============================================================================
 
 auto iso639(std::string_view lang) -> std::optional<uint16_t> {
-  static constexpr std::pair<std::string_view, std::string_view> TWO_TO_THREE[] = {
-      {"ar", "ara"}, {"bg", "bul"}, {"ca", "cat"}, {"cs", "ces"}, {"da", "dan"}, {"de", "deu"},
-      {"el", "ell"}, {"en", "eng"}, {"es", "spa"}, {"et", "est"}, {"fa", "fas"}, {"fi", "fin"},
-      {"fr", "fra"}, {"he", "heb"}, {"hi", "hin"}, {"hr", "hrv"}, {"hu", "hun"}, {"id", "ind"},
-      {"it", "ita"}, {"ja", "jpn"}, {"ko", "kor"}, {"lt", "lit"}, {"lv", "lav"}, {"ms", "msa"},
-      {"nb", "nob"}, {"nl", "nld"}, {"no", "nor"}, {"pl", "pol"}, {"pt", "por"}, {"ro", "ron"},
-      {"ru", "rus"}, {"sk", "slk"}, {"sl", "slv"}, {"sr", "srp"}, {"sv", "swe"}, {"th", "tha"},
-      {"tr", "tur"}, {"uk", "ukr"}, {"vi", "vie"}, {"zh", "zho"},
-  };
-  std::string code;
-  for (const char c : lang.substr(0, lang.find_first_of("-_"))) {
-    code.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  if (code.size() == 2) {
-    for (const auto& [two, three] : TWO_TO_THREE) {
-      if (two == code) code = three;
-    }
-  }
-  if (code.size() != 3 || !std::ranges::all_of(code, [](char c) { return c >= 'a' && c <= 'z'; })) return std::nullopt;
-  return static_cast<uint16_t>(((code[0] - 0x60) << 10) | ((code[1] - 0x60) << 5) | (code[2] - 0x60));
+  const auto code = iso639T(lang);
+  if (!code) return std::nullopt;
+  const std::string& c = *code;
+  return static_cast<uint16_t>(((c[0] - 0x60) << 10) | ((c[1] - 0x60) << 5) | (c[2] - 0x60));
 }
 
 constexpr uint16_t LANGUAGE_UND = ((('u' - 0x60) << 10) | (('n' - 0x60) << 5) | ('d' - 0x60));
@@ -764,8 +749,9 @@ auto isCodecHeader(OMCodecId codec, std::span<const uint8_t> d) -> bool {
 }
 
 auto isPcm(OMCodecId c) -> bool {
-  return c == OM_CODEC_PCM_U8 || c == OM_CODEC_PCM_S16LE || c == OM_CODEC_PCM_S16BE || c == OM_CODEC_PCM_S32LE ||
-         c == OM_CODEC_PCM_S32BE || c == OM_CODEC_PCM_F32LE || c == OM_CODEC_PCM_F64LE;
+  return c == OM_CODEC_PCM_U8 || c == OM_CODEC_PCM_S16LE || c == OM_CODEC_PCM_S16BE || c == OM_CODEC_PCM_S24LE ||
+         c == OM_CODEC_PCM_S24BE || c == OM_CODEC_PCM_S32LE || c == OM_CODEC_PCM_S32BE || c == OM_CODEC_PCM_F32LE ||
+         c == OM_CODEC_PCM_F64LE;
 }
 
 // ==== The muxer ================================================================================
@@ -1092,8 +1078,9 @@ auto BMFFMuxer::setupTrack(MuxTrack& t) -> bool {
     case OM_CODEC_H263: t.entry_type = fourcc("s263"); break;
     case OM_CODEC_VC3: t.entry_type = fourcc("AVdn"); break;
     case OM_CODEC_PRORES:
-      // Proxy shares profile 0 with "not stated", so only the other four are told apart.
+      // Not stated: 422, which is what the FFmpeg encoders make of 4:2:2 pictures.
       switch (f.profile) {
+        case OM_PROFILE_PRORES_PROXY: t.entry_type = fourcc("apco"); break;
         case OM_PROFILE_PRORES_LT: t.entry_type = fourcc("apcs"); break;
         case OM_PROFILE_PRORES_HQ: t.entry_type = fourcc("apch"); break;
         case OM_PROFILE_PRORES_4444: t.entry_type = fourcc("ap4h"); break;
@@ -1134,12 +1121,15 @@ auto BMFFMuxer::setupTrack(MuxTrack& t) -> bool {
     case OM_CODEC_PCM_U8:
     case OM_CODEC_PCM_S16LE:
     case OM_CODEC_PCM_S16BE:
+    case OM_CODEC_PCM_S24LE:
+    case OM_CODEC_PCM_S24BE:
     case OM_CODEC_PCM_S32LE:
     case OM_CODEC_PCM_S32BE:
     case OM_CODEC_PCM_F32LE:
     case OM_CODEC_PCM_F64LE: {
       uint32_t bits = 16;
       if (t.codec == OM_CODEC_PCM_U8) bits = 8;
+      else if (t.codec == OM_CODEC_PCM_S24LE || t.codec == OM_CODEC_PCM_S24BE) bits = 24;
       else if (t.codec == OM_CODEC_PCM_S32LE || t.codec == OM_CODEC_PCM_S32BE || t.codec == OM_CODEC_PCM_F32LE) bits = 32;
       else if (t.codec == OM_CODEC_PCM_F64LE) bits = 64;
       if (f.audio.channels == 0) return unsupported("PCM without a channel count");
@@ -1151,6 +1141,8 @@ auto BMFFMuxer::setupTrack(MuxTrack& t) -> bool {
           case OM_CODEC_PCM_U8: t.entry_type = fourcc("raw "); break;
           case OM_CODEC_PCM_S16LE: t.entry_type = fourcc("sowt"); break;
           case OM_CODEC_PCM_S16BE: t.entry_type = fourcc("twos"); break;
+          case OM_CODEC_PCM_S24LE:
+          case OM_CODEC_PCM_S24BE: t.entry_type = fourcc("in24"); break;
           case OM_CODEC_PCM_S32LE:
           case OM_CODEC_PCM_S32BE: t.entry_type = fourcc("in32"); break;
           case OM_CODEC_PCM_F32LE: t.entry_type = fourcc("fl32"); break;
@@ -3622,7 +3614,7 @@ void BMFFMuxer::writeAudioEntry(BoxWriter& w, MuxTrack& t) {
     default:
       if (!t.qt_pcm && t.pcm_frame_bytes) {
         BoxWriter p;
-        const bool little = t.codec == OM_CODEC_PCM_S16LE || t.codec == OM_CODEC_PCM_S32LE ||
+        const bool little = t.codec == OM_CODEC_PCM_S16LE || t.codec == OM_CODEC_PCM_S24LE || t.codec == OM_CODEC_PCM_S32LE ||
                             t.codec == OM_CODEC_PCM_F32LE || t.codec == OM_CODEC_PCM_F64LE;
         p.u32(0).u8(little ? 1 : 0).u8(static_cast<uint8_t>(a.bit_depth));
         config = p.take();
@@ -3644,7 +3636,7 @@ void BMFFMuxer::writeAudioEntry(BoxWriter& w, MuxTrack& t) {
     if (rate > 65535 || channels > 2) {
       // Version 2 sound description: any rate, any channel count.
       const bool is_float = t.codec == OM_CODEC_PCM_F32LE || t.codec == OM_CODEC_PCM_F64LE;
-      const bool big = t.codec == OM_CODEC_PCM_S16BE || t.codec == OM_CODEC_PCM_S32BE;
+      const bool big = t.codec == OM_CODEC_PCM_S16BE || t.codec == OM_CODEC_PCM_S24BE || t.codec == OM_CODEC_PCM_S32BE;
       uint32_t flags = 0x8; // packed
       if (is_float) flags |= 0x1;
       if (big) flags |= 0x2;
@@ -3661,7 +3653,8 @@ void BMFFMuxer::writeAudioEntry(BoxWriter& w, MuxTrack& t) {
       w.u32(1).u32(bytes).u32(t.pcm_frame_bytes).u32(bytes);
     }
     // Little-endian samples under a big-endian fourcc are told by `enda`.
-    if (t.codec == OM_CODEC_PCM_S32LE || t.codec == OM_CODEC_PCM_F32LE || t.codec == OM_CODEC_PCM_F64LE) {
+    if (t.codec == OM_CODEC_PCM_S24LE || t.codec == OM_CODEC_PCM_S32LE || t.codec == OM_CODEC_PCM_F32LE ||
+        t.codec == OM_CODEC_PCM_F64LE) {
       w.begin(fourcc("wave"));
       w.begin(fourcc("frma"));
       w.u32(t.entry_type);

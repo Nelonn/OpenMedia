@@ -240,8 +240,8 @@ static auto pcmDefaultLittleEndian(uint32_t fmt) -> bool {
   return fmt == ATOM('s', 'o', 'w', 't') || fmt == ATOM('r', 'a', 'w', ' ');
 }
 
-// OM_CODEC_NONE for layouts this codec set has no id for (24-bit, big-endian
-// float). Reporting the track as unsupported beats decoding it as noise.
+// OM_CODEC_NONE for layouts this codec set has no id for (big-endian float).
+// Reporting the track as unsupported beats decoding it as noise.
 static auto pcmCodecId(PcmLayout layout, bool little_endian) -> OMCodecId {
   switch (layout) {
     case PcmLayout::U8: return OM_CODEC_PCM_U8; // endian-neutral
@@ -249,7 +249,7 @@ static auto pcmCodecId(PcmLayout layout, bool little_endian) -> OMCodecId {
     case PcmLayout::S32: return little_endian ? OM_CODEC_PCM_S32LE : OM_CODEC_PCM_S32BE;
     case PcmLayout::F32: return little_endian ? OM_CODEC_PCM_F32LE : OM_CODEC_NONE;
     case PcmLayout::F64: return little_endian ? OM_CODEC_PCM_F64LE : OM_CODEC_NONE;
-    case PcmLayout::S24:
+    case PcmLayout::S24: return little_endian ? OM_CODEC_PCM_S24LE : OM_CODEC_PCM_S24BE;
     case PcmLayout::Unknown:
     default: return OM_CODEC_NONE;
   }
@@ -1117,11 +1117,33 @@ inline void parseAv1c(std::span<const uint8_t> body, BMFFTrack& track) {
 }
 
 // InputSampleRate only records what the encoder was fed; Opus always decodes at 48 kHz.
+// dOps is the big-endian twin of Ogg's OpusHead (RFC 7845 5.1). Everything in OpenMedia that
+// takes Opus extradata (the decoder, the Matroska muxer's CodecPrivate) wants the OpusHead, so
+// the box is rewritten into one here; the BMFF muxer turns it back into dOps.
 inline void parseDops(std::span<const uint8_t> body, BMFFTrack& track) {
-  if (body.size() < 11) return;
-  track.track.format.audio.channels = body[1];
+  if (body.size() < 11 || body[0] != 0) return;
+  const uint8_t channels = body[1];
+  const uint8_t family = body[10];
+  const size_t table = family != 0 ? 2u + channels : 0u;
+  if (body.size() < 11u + table) return;
+  track.track.format.audio.channels = channels;
   track.track.format.audio.sample_rate = 48000u;
-  track.track.extradata.assign(body.begin(), body.end());
+
+  std::vector<uint8_t> head(19 + table);
+  std::memcpy(head.data(), "OpusHead", 8);
+  head[8] = 1; // OpusHead version
+  head[9] = channels;
+  head[10] = body[3]; // pre-skip, BE -> LE
+  head[11] = body[2];
+  head[12] = body[7]; // input sample rate
+  head[13] = body[6];
+  head[14] = body[5];
+  head[15] = body[4];
+  head[16] = body[9]; // output gain
+  head[17] = body[8];
+  head[18] = family;
+  if (table) std::memcpy(head.data() + 19, body.data() + 11, table);
+  track.track.extradata = std::move(head);
 }
 
 // AudioSampleEntry habitually claims two channels even for 5.1, so only this box is
@@ -3671,6 +3693,8 @@ private:
             else if (little && bits == 64) codec = OM_CODEC_PCM_F64LE;
           } else if (bits == 16) {
             codec = little ? OM_CODEC_PCM_S16LE : OM_CODEC_PCM_S16BE;
+          } else if (bits == 24) {
+            codec = little ? OM_CODEC_PCM_S24LE : OM_CODEC_PCM_S24BE;
           } else if (bits == 32) {
             codec = little ? OM_CODEC_PCM_S32LE : OM_CODEC_PCM_S32BE;
           }

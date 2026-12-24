@@ -41,6 +41,11 @@ OM_ENUM(OMPixelFormat, uint32_t) {
     OM_FORMAT_YUV444P10 = OM_MAGIC('I410'),
     OM_FORMAT_YUV444P12 = OM_MAGIC('I412'),
     OM_FORMAT_YUV444P16 = OM_MAGIC('I416'),
+    // Planar 4:4:4 with a fourth, full-size alpha plane (ProRes 4444): Y, U, V, A, each sample
+    // in a 16-bit little-endian word.
+    OM_FORMAT_YUVA444P10 = OM_MAGIC('A410'),
+    OM_FORMAT_YUVA444P12 = OM_MAGIC('A412'),
+    OM_FORMAT_YUVA444P16 = OM_MAGIC('A416'),
     // Packed 4:4:4, one sample per pixel, as Direct3D decodes into them:
     // AYUV bytes V,U,Y,A; Y410 one 32-bit word, U in bits 0-9, Y 10-19, V 20-29;
     // Y416 16-bit U,Y,V,A with the valid bits in the MSBs.
@@ -193,6 +198,9 @@ inline auto getBytesPerPixel(OMPixelFormat fmt, uint8_t plane_idx) noexcept -> u
     case OM_FORMAT_YUV444P10:
     case OM_FORMAT_YUV444P12:
     case OM_FORMAT_YUV444P16:
+    case OM_FORMAT_YUVA444P10:
+    case OM_FORMAT_YUVA444P12:
+    case OM_FORMAT_YUVA444P16:
       return 2;
     case OM_FORMAT_R8G8B8A8:
     case OM_FORMAT_B8G8R8A8:
@@ -264,6 +272,12 @@ inline auto getNumPlanes(OMPixelFormat fmt) noexcept -> uint32_t {
     case OM_FORMAT_YUV444P16:
       return 3;
 
+      // Planar with alpha (Y, U, V, A)
+    case OM_FORMAT_YUVA444P10:
+    case OM_FORMAT_YUVA444P12:
+    case OM_FORMAT_YUVA444P16:
+      return 4;
+
     default:
       return 1;
   }
@@ -321,6 +335,9 @@ inline auto getPlaneDimensions(OMPixelFormat format, uint32_t plane_idx, uint32_
     case OM_FORMAT_YUV444P10:
     case OM_FORMAT_YUV444P12:
     case OM_FORMAT_YUV444P16:
+    case OM_FORMAT_YUVA444P10:
+    case OM_FORMAT_YUVA444P12:
+    case OM_FORMAT_YUVA444P16:
       return {width, height};
 
       // 4:4:4 semi-planar

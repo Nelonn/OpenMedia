@@ -96,6 +96,10 @@ void registerBuiltInCodecs(CodecRegistry* registry) noexcept {
   registry->registerCodec(&CODEC_PCM_U8);
   registry->registerCodec(&CODEC_PCM_S16LE);
   registry->registerCodec(&CODEC_PCM_S32LE);
+  registry->registerCodec(&CODEC_PCM_S16BE);
+  registry->registerCodec(&CODEC_PCM_S24LE);
+  registry->registerCodec(&CODEC_PCM_S24BE);
+  registry->registerCodec(&CODEC_PCM_S32BE);
   registry->registerCodec(&CODEC_PCM_F32LE);
   registry->registerCodec(&CODEC_PCM_F64LE);
 #if defined(__APPLE__)

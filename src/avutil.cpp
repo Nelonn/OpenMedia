@@ -33,6 +33,7 @@ auto LibAVUtil::load() -> bool {
                resolve(av_get_pix_fmt_name, "av_get_pix_fmt_name") &&
                resolve(av_get_sample_fmt_name, "av_get_sample_fmt_name") &&
                resolve(av_dict_set, "av_dict_set") &&
+               resolve(av_opt_set_int, "av_opt_set_int") &&
                resolve(av_dict_free, "av_dict_free") &&
                resolve(av_get_media_type_string, "av_get_media_type_string") &&
                resolve(av_log_set_callback, "av_log_set_callback") &&
@@ -112,6 +113,9 @@ auto avPixelFormatToOmPixelFormat(AVPixelFormat av_fmt) -> OMPixelFormat {
     case AV_PIX_FMT_YUV444P12BE: return OM_FORMAT_YUV444P12;
     case AV_PIX_FMT_YUV444P16LE:
     case AV_PIX_FMT_YUV444P16BE: return OM_FORMAT_YUV444P16;
+    case AV_PIX_FMT_YUVA444P10LE: return OM_FORMAT_YUVA444P10;
+    case AV_PIX_FMT_YUVA444P12LE: return OM_FORMAT_YUVA444P12;
+    case AV_PIX_FMT_YUVA444P16LE: return OM_FORMAT_YUVA444P16;
     default: return OM_FORMAT_UNKNOWN;
   }
 }
@@ -266,6 +270,9 @@ auto omPixelFormatToAvPixelFormat(OMPixelFormat om_fmt) -> AVPixelFormat {
     case OM_FORMAT_YUV444P10: return AV_PIX_FMT_YUV444P10LE;
     case OM_FORMAT_YUV444P12: return AV_PIX_FMT_YUV444P12LE;
     case OM_FORMAT_YUV444P16: return AV_PIX_FMT_YUV444P16LE;
+    case OM_FORMAT_YUVA444P10: return AV_PIX_FMT_YUVA444P10LE;
+    case OM_FORMAT_YUVA444P12: return AV_PIX_FMT_YUVA444P12LE;
+    case OM_FORMAT_YUVA444P16: return AV_PIX_FMT_YUVA444P16LE;
     default: return AV_PIX_FMT_NONE;
   }
 }
@@ -283,6 +290,39 @@ auto omSampleFormatToAvSampleFormat(OMSampleFormat om_fmt) -> AVSampleFormat {
 
 auto av_make_q(int num, int den) -> AVRational {
   return {num, den};
+}
+
+// libavcodec/defs.h's values, spelled out: older headers name them FF_PROFILE_*.
+constexpr int AV_UNKNOWN_PROFILE = -99;
+constexpr int AV_HEVC_REXT = 4;
+constexpr int AV_HEVC_SCC = 9;
+constexpr int AV_MPEG2_AAC_LOW = 128;
+
+auto omProfileToAvProfile(OMCodecId codec, OMProfile profile) -> int {
+  if (profile == OM_PROFILE_NONE) return AV_UNKNOWN_PROFILE;
+  const int p = static_cast<int>(profile);
+  switch (codec) {
+    case OM_CODEC_PRORES:
+    case OM_CODEC_VC3: return p - 1;
+    case OM_CODEC_AAC: return p >= OM_PROFILE_MPEG2_AAC_LOW ? p : p - 1;
+    case OM_CODEC_H265:
+      if (profile == OM_PROFILE_H265_SCC) return AV_HEVC_SCC;
+      return p > OM_PROFILE_H265_REXT ? AV_HEVC_REXT : p;
+    default: return p;
+  }
+}
+
+auto avProfileToOmProfile(OMCodecId codec, int profile) -> OMProfile {
+  if (profile < 0) return OM_PROFILE_NONE;
+  switch (codec) {
+    case OM_CODEC_PRORES:
+    case OM_CODEC_VC3: return static_cast<OMProfile>(profile + 1);
+    case OM_CODEC_AAC: return static_cast<OMProfile>(profile >= AV_MPEG2_AAC_LOW ? profile : profile + 1);
+    case OM_CODEC_H265:
+      if (profile == AV_HEVC_SCC) return OM_PROFILE_H265_SCC;
+      return static_cast<OMProfile>(profile);
+    default: return static_cast<OMProfile>(profile);
+  }
 }
 
 template<>

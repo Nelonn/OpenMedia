@@ -1,6 +1,7 @@
 // The Matroska muxer, checked by reading what it writes back through the library's own Matroska
 // demuxer: frames that show in another order than they decode, priming stamped before zero or
-// stated as ENCODER_DELAY, padding as DiscardPadding, text subtitles, and tags alongside chapters.
+// stated as ENCODER_DELAY, padding as DiscardPadding, text subtitles, tags alongside chapters,
+// track names and languages, and 24-bit PCM.
 //
 // It uses the clips in tests/data:
 //   h264_bframes_aac_tx3g.mp4  two seconds of H.264 with B-frames, AAC with its priming and a
@@ -391,6 +392,112 @@ void tagsWithChapters(const FormatRegistry& formats) {
   expectEqual(name + ": packets", static_cast<int64_t>(media->packets.size()), 1);
 }
 
+// Per-track Name and Language: German goes in as "de", is written in Matroska's bibliographic
+// form ("ger") and read back as MP4 has it ("deu"); a track without one stays undetermined
+// instead of turning English.
+void trackNamesAndLanguages(const FormatRegistry& formats) {
+  const std::string name = "track names";
+  std::vector<uint8_t> out;
+  auto muxer = formats.createEncoder(OM_CONTAINER_MKV);
+  if (!muxer || muxer->open(std::make_unique<MemoryOutput>(out)) != OM_SUCCESS) {
+    fail(name + ": does not open for writing");
+    return;
+  }
+  struct Want {
+    std::string_view title, language, read_back;
+  };
+  constexpr Want WANT[] = {{"Русские", "rus", "rus"}, {"Deutsch", "de", "deu"}, {"", "", ""}};
+  std::vector<int32_t> indices;
+  for (const Want& want : WANT) {
+    Track track;
+    track.format.type = OM_MEDIA_SUBTITLE;
+    track.format.codec_id = OM_CODEC_SUBRIP;
+    track.time_base = {1, 1000};
+    if (!want.title.empty()) track.metadata.setString(TITLE, want.title);
+    if (!want.language.empty()) track.metadata.setString(LANGUAGE, want.language);
+    indices.push_back(muxer->addTrack(track));
+  }
+  for (const int32_t index : indices) {
+    Packet packet;
+    packet.allocate(2);
+    std::memcpy(packet.bytes.data(), "Hi", 2);
+    packet.stream_index = index;
+    packet.pts = packet.dts = 100;
+    packet.duration = 500;
+    packet.is_keyframe = true;
+    if (muxer->writePacket(packet) != OM_SUCCESS) fail(name + ": packet refused");
+  }
+  if (muxer->finalize() != OM_SUCCESS) {
+    fail(name + ": finalize failed");
+    return;
+  }
+  constexpr std::string_view GER = "ger";
+  if (std::search(out.begin(), out.end(), GER.begin(), GER.end()) == out.end()) fail(name + ": no \"ger\" in the file");
+
+  const auto media = demux(formats, OM_CONTAINER_MKV, std::move(out), name);
+  if (!media) return;
+  const auto& tracks = media->demuxer->tracks();
+  expectEqual(name + ": tracks", static_cast<int64_t>(tracks.size()), 3);
+  for (size_t i = 0; i < std::min<size_t>(tracks.size(), 3); ++i) {
+    const std::string title = tracks[i].metadata.getString(TITLE);
+    const std::string language = tracks[i].metadata.getString(LANGUAGE);
+    if (title != WANT[i].title) fail(name + ": track " + std::to_string(i) + " titled \"" + title + "\"");
+    if (language != WANT[i].read_back) fail(name + ": track " + std::to_string(i) + " language \"" + language + "\"");
+  }
+}
+
+// 24-bit PCM is A_PCM/INT/LIT or A_PCM/INT/BIG with BitDepth 24, and comes back as S24, not as the
+// 16-bit samples the codec id alone would say. S16LE with a bit depth of 24, as callers had to
+// write it before S24 existed, still makes 24-bit Matroska.
+void pcm24(const FormatRegistry& formats) {
+  struct Case {
+    OMCodecId written, read;
+    const char* name;
+  };
+  constexpr Case CASES[] = {{OM_CODEC_PCM_S24LE, OM_CODEC_PCM_S24LE, "pcm24 le"},
+                            {OM_CODEC_PCM_S24BE, OM_CODEC_PCM_S24BE, "pcm24 be"},
+                            {OM_CODEC_PCM_S16LE, OM_CODEC_PCM_S24LE, "pcm24 as s16 + depth"}};
+  for (const auto& [codec, expected, case_name] : CASES) {
+    const std::string name = case_name;
+    std::vector<uint8_t> out;
+    auto muxer = formats.createEncoder(OM_CONTAINER_MKV);
+    if (!muxer || muxer->open(std::make_unique<MemoryOutput>(out)) != OM_SUCCESS) {
+      fail(name + ": does not open for writing");
+      continue;
+    }
+    Track track;
+    track.format.type = OM_MEDIA_AUDIO;
+    track.format.codec_id = codec;
+    track.format.audio = {.sample_rate = 48000, .channels = 2, .bit_depth = 24};
+    track.time_base = {1, 48000};
+    const int32_t index = muxer->addTrack(track);
+    std::vector<uint8_t> want;
+    for (int p = 0; p < 4; ++p) {
+      Packet packet;
+      packet.allocate(480 * 2 * 3);
+      for (size_t i = 0; i < packet.bytes.size(); ++i) packet.bytes[i] = static_cast<uint8_t>(i * 29 + p);
+      want.insert(want.end(), packet.bytes.begin(), packet.bytes.end());
+      packet.stream_index = index;
+      packet.pts = packet.dts = p * 480;
+      packet.duration = 480;
+      packet.is_keyframe = true;
+      if (muxer->writePacket(packet) != OM_SUCCESS) fail(name + ": packet refused");
+    }
+    if (muxer->finalize() != OM_SUCCESS) {
+      fail(name + ": finalize failed");
+      continue;
+    }
+    const auto media = demux(formats, OM_CONTAINER_MKV, std::move(out), name);
+    if (!media) continue;
+    const Track& read = media->demuxer->tracks().at(0);
+    if (read.format.codec_id != expected) fail(name + ": read back as another codec");
+    expectEqual(name + ": bit depth", read.format.audio.bit_depth, 24);
+    std::vector<uint8_t> got;
+    for (const Packet& packet : media->packets) got.insert(got.end(), packet.bytes.begin(), packet.bytes.end());
+    if (got != want) fail(name + ": samples changed");
+  }
+}
+
 } // namespace
 
 auto main(int argc, char** argv) -> int {
@@ -408,6 +515,8 @@ auto main(int argc, char** argv) -> int {
   opusRemux(formats, dir);
   textSubtitles(formats);
   tagsWithChapters(formats);
+  trackNamesAndLanguages(formats);
+  pcm24(formats);
 
   if (failures) {
     std::fprintf(stderr, "%d failure(s)\n", failures);
