@@ -63,9 +63,12 @@ struct FLACFrameHeader {
 
 // RFC 9639 §9.1.5: a variable-block-size stream codes the sample number in the
 // frame header, a fixed-block-size one codes the frame number instead.
-static auto frameStartSample(const FLACFrameHeader& header) -> int64_t {
-  return header.variable_block_size ? header.coded_number
-                                    : header.coded_number * header.block_size;
+// A fixed-blocksize frame is numbered in blocks of the stream's size (RFC 9639 9.1.5), which its
+// own size is not when it is the short last frame.
+static auto frameStartSample(const FLACFrameHeader& header, uint32_t stream_block_size) -> int64_t {
+  if (header.variable_block_size) return header.coded_number;
+  const int64_t block = stream_block_size != 0 ? stream_block_size : header.block_size;
+  return header.coded_number * block;
 }
 
 static auto crc8(const uint8_t* data, size_t len) -> uint8_t {
@@ -218,6 +221,8 @@ class FLACDemuxer final : public BaseDemuxer {
   size_t read_begin_ = 0;
   size_t read_end_ = 0;
   int64_t read_origin_ = 0; // file offset of read_buf_[read_begin_]
+  // The input ran dry since the last resetBuffer() or locateFrame(), so a top-up need not ask again.
+  bool eof_ = false;
 
 public:
   auto open(std::unique_ptr<InputStream> input) -> OMError override {
@@ -456,6 +461,7 @@ private:
     read_begin_ = 0;
     read_end_ = 0;
     read_origin_ = origin;
+    eof_ = false;
   }
 
   // May compact the buffer, so pointers over it must be re-derived; offsets from cur() hold.
@@ -475,9 +481,13 @@ private:
     }
 
     while (avail() < needed) {
+      if (eof_) return false;
       const size_t n = input_->read(
           std::span(read_buf_.data() + read_end_, read_buf_.size() - read_end_));
-      if (n == 0) return false;
+      if (n == 0) {
+        eof_ = true;
+        return false;
+      }
       read_end_ += n;
     }
     return true;
@@ -488,6 +498,12 @@ private:
     const bool ok = ensureBytes(needed);
     br.rebind(std::span(cur(), avail()));
     return ok;
+  }
+
+  // Reads ahead as far as the input allows. For lookahead margins only: near the end of the
+  // file they ask for more than is left, and `br` itself catches a read past what there is.
+  void topUp(size_t wanted, BitReader& br) {
+    ensureRebind(wanted, br);
   }
 
   void consume(size_t n) {
@@ -603,8 +619,22 @@ private:
     }
   }
 
+  // Whether a valid frame header starts anywhere in the buffer after its first byte.
+  auto frameHeaderFollows() const -> bool {
+    FLACFrameHeader header = {};
+    for (size_t i = 1; i < avail();) {
+      const size_t hit = findSync(cur() + i, avail() - i);
+      if (hit == NO_SYNC) return false;
+      i += hit;
+      if (parseFrameHeader(cur() + i, avail() - i, header)) return true;
+      ++i;
+    }
+    return false;
+  }
+
   // A frame carries no length, so the end is found by walking subframes to the CRC-16.
   auto locateFrame(FLACFrameHeader& header, size_t& frame_size) -> bool {
+    eof_ = false; // the input may have grown since
     for (;;) {
       if (!findNextFrameHeader(header)) return false;
 
@@ -612,6 +642,13 @@ private:
       br.skipBits(static_cast<size_t>(header.size) * 8);
 
       if (!consumeSubframes(br, header) || !br.ok()) {
+        // A file cut off inside its last frame runs out of input mid-subframe; what there is
+        // still goes out, as it would were only the CRC-16 missing. Unless another frame
+        // follows: then this was a false sync that read on to the end.
+        if (eof_ && (!br.ok() || br.bitsLeft() < 32) && !frameHeaderFollows()) {
+          frame_size = avail();
+          return true;
+        }
         consume(1); // false sync inside audio data
         continue;
       }
@@ -646,7 +683,7 @@ private:
     memcpy(pkt.bytes.data(), cur(), frame_size);
 
     // Better than a running total: a seek lands exactly, and a corrupt frame shifts nothing after it.
-    current_sample_pos_ = frameStartSample(header);
+    current_sample_pos_ = frameStartSample(header, stream_info_.max_blocksize);
 
     pkt.stream_index = 0;
     pkt.pos = read_origin_;
@@ -668,6 +705,7 @@ private:
 
     for (int ch = 0; ch < channels; ch++) {
       int bps = static_cast<int>(stream_info_.bits_per_sample);
+      if (!br.ok()) return false;
       if (has_side) {
         const bool is_side = (assignment == 8 && ch == 1) ||
                              (assignment == 9 && ch == 0) ||
@@ -675,7 +713,7 @@ private:
         if (is_side) bps++;
       }
 
-      if (!ensureRebind(br.bytePosition() + 2, br)) return false;
+      topUp(br.bytePosition() + 2, br);
 
       const uint32_t sf_header = br.readBits(8);
       if (sf_header & 0x80) return false; // reserved bit must be zero
@@ -686,10 +724,7 @@ private:
         // Wasted bits are unary-coded: k zeros then a stop bit means k+1.
         int k = 0;
         for (;;) {
-          if (br.bytePosition() + 2 > avail() &&
-              !ensureRebind(br.bytePosition() + 64, br)) {
-            return false;
-          }
+          if (br.bytePosition() + 2 > avail()) topUp(br.bytePosition() + 64, br);
           if (br.readBits(1) != 0) break;
           if (++k > 30) return false;
         }
@@ -698,20 +733,20 @@ private:
       if (bps <= 0) return false;
 
       if (type == 0) { // SUBFRAME_CONSTANT
-        if (!ensureRebind(br.bytePosition() + static_cast<size_t>((bps + 7) / 8) + 1, br)) return false;
+        topUp(br.bytePosition() + static_cast<size_t>((bps + 7) / 8) + 1, br);
         br.skipBits(static_cast<size_t>(bps));
 
       } else if (type == 1) { // SUBFRAME_VERBATIM
         const int64_t verbatim_bits = static_cast<int64_t>(bps) * block_size;
         const size_t verbatim_bytes = static_cast<size_t>((verbatim_bits + 7) / 8);
-        if (!ensureRebind(br.bytePosition() + verbatim_bytes + 1, br)) return false;
+        topUp(br.bytePosition() + verbatim_bytes + 1, br);
         br.skipBits(static_cast<size_t>(verbatim_bits));
 
       } else if (type >= 8 && type <= 12) { // SUBFRAME_FIXED
         const int order = type - 8;
         if (order > block_size) return false;
         const int64_t warmup_bits = static_cast<int64_t>(bps) * order;
-        if (!ensureRebind(br.bytePosition() + static_cast<size_t>((warmup_bits + 7) / 8) + 16, br)) return false;
+        topUp(br.bytePosition() + static_cast<size_t>((warmup_bits + 7) / 8) + 16, br);
         br.skipBits(static_cast<size_t>(warmup_bits));
         if (!consumeResidual(br, block_size, order)) return false;
 
@@ -719,12 +754,12 @@ private:
         const int order = type - 31;
         if (order > block_size) return false;
         const int64_t warmup_bits = static_cast<int64_t>(bps) * order;
-        if (!ensureRebind(br.bytePosition() + static_cast<size_t>((warmup_bits + 7) / 8) + 32, br)) return false;
+        topUp(br.bytePosition() + static_cast<size_t>((warmup_bits + 7) / 8) + 32, br);
         br.skipBits(static_cast<size_t>(warmup_bits));
         const int qlp_precision = static_cast<int>(br.readBits(4)) + 1;
         br.skipBits(5); // qlp_shift
         const int64_t coeff_bits = static_cast<int64_t>(qlp_precision) * order;
-        if (!ensureRebind(br.bytePosition() + static_cast<size_t>((coeff_bits + 7) / 8) + 16, br)) return false;
+        topUp(br.bytePosition() + static_cast<size_t>((coeff_bits + 7) / 8) + 16, br);
         br.skipBits(static_cast<size_t>(coeff_bits));
         if (!consumeResidual(br, block_size, order)) return false;
 
@@ -737,7 +772,7 @@ private:
 
   // Rice-coded residual, RFC 9639 §10.2.5.
   auto consumeResidual(BitReader& br, int block_size, int predictor_order) -> bool {
-    if (!ensureRebind(br.bytePosition() + 2, br)) return false;
+    topUp(br.bytePosition() + 2, br);
 
     const int coding_method = static_cast<int>(br.readBits(2));
     if (coding_method > 1) return false;
@@ -747,7 +782,7 @@ private:
     const int escape_value = (coding_method == 0) ? 15 : 31;
 
     for (int p = 0; p < num_partitions; p++) {
-      if (!ensureRebind(br.bytePosition() + 4, br)) return false;
+      topUp(br.bytePosition() + 4, br);
 
       const int rice_param = static_cast<int>(br.readBits(rice_param_bits));
 
@@ -763,11 +798,11 @@ private:
 
       if (rice_param == escape_value) {
         // Escaped: 5 bits of raw_bits, then raw_bits per sample.
-        if (!ensureRebind(br.bytePosition() + 2, br)) return false;
+        topUp(br.bytePosition() + 2, br);
         const int raw_bits = static_cast<int>(br.readBits(5));
         const int64_t total_bits = static_cast<int64_t>(raw_bits) * samples_in_partition;
         const size_t need = br.bytePosition() + static_cast<size_t>((total_bits + 7) / 8) + 1;
-        if (!ensureRebind(need, br)) return false;
+        topUp(need, br);
         br.skipBits(static_cast<size_t>(total_bits));
         continue;
       }
@@ -777,10 +812,7 @@ private:
       for (int s = 0; s < samples_in_partition; s++) {
         uint32_t zeros = 0;
         for (;;) {
-          if (br.bytePosition() + 16 > avail() &&
-              !ensureRebind(br.bytePosition() + RESIDUAL_LOOKAHEAD, br)) {
-            return false;
-          }
+          if (br.bytePosition() + 16 > avail()) topUp(br.bytePosition() + RESIDUAL_LOOKAHEAD, br);
           const auto lead = static_cast<uint32_t>(std::countl_zero(br.peekBits(32)));
           if (lead < 32) {
             br.skipBits(lead + 1);
@@ -831,7 +863,7 @@ private:
         continue;
       }
 
-      const int64_t sample = frameStartSample(header);
+      const int64_t sample = frameStartSample(header, stream_info_.max_blocksize);
       if (sample <= target_sample) {
         lo_pos = read_origin_; // the header's own offset, not the probe point
         lo_sample = sample;
@@ -849,7 +881,7 @@ private:
     while (current_sample_pos_ < target_sample) {
       if (!findNextFrameHeader(header)) return;
 
-      current_sample_pos_ = frameStartSample(header);
+      current_sample_pos_ = frameStartSample(header, stream_info_.max_blocksize);
       if (current_sample_pos_ + header.block_size > target_sample) return;
 
       // A frame is at least min_framesize long, so this cannot cross the next sync word.
