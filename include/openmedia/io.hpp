@@ -108,6 +108,23 @@ public:
    */
   virtual auto flush() -> bool = 0;
 
+  /**
+   * Returns true if read() gives back what was written, at any position seek() reaches.
+   * Optional: without it a muxer that rearranges its output in place (an MP4 with `moov` ahead
+   * of the media) buffers the media instead.
+   */
+  virtual auto canRead() const -> bool { return false; }
+
+  /**
+   * Reads bytes written earlier, from the current position. Only when canRead().
+   * Returns the number of bytes actually read.
+   */
+  virtual auto read(std::span<uint8_t> data) -> size_t {
+    (void) data;
+    return 0;
+  }
+
+  /** A file the stream can also read back. */
   static auto createFileStream(const std::string& path) noexcept -> std::unique_ptr<OutputStream>;
 };
 

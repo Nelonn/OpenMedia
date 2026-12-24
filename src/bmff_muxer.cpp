@@ -17,10 +17,12 @@
 #include <openmedia/metadata_keys.hpp>
 #include <openmedia/muxer_options.hpp>
 #include <util/color_codes.hpp>
+#include <util/date_time.hpp>
 #include <util/io_util.hpp>
 #include <util/language.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -38,6 +40,17 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#if defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <filesystem>
+#include <io.h>
+#include <process.h>
+#include <share.h>
+#include <sys/stat.h>
+#include <system_error>
+#endif
 
 namespace openmedia {
 namespace {
@@ -219,16 +232,74 @@ public:
     return true;
   }
 
+  // Moves the bytes in [from, pos()) `by` further into the output, the last block first so that
+  // none is overwritten before it is read, as FFmpeg's faststart does. The position ends at the
+  // new end.
+  auto shift(int64_t from, int64_t by) -> bool {
+    if (failed_ || !canReadBack() || from > pos_ || by < 0) return false;
+    if (by == 0) return true;
+    std::vector<uint8_t> block(static_cast<size_t>(std::min<int64_t>(pos_ - from, 4 << 20)));
+    for (int64_t left = pos_; left > from;) {
+      const auto n = static_cast<size_t>(std::min<int64_t>(left - from, static_cast<int64_t>(block.size())));
+      left -= static_cast<int64_t>(n);
+      const std::span<uint8_t> chunk(block.data(), n);
+      if (!out_->seek(left, Whence::BEG) || out_->read(chunk) != n || !out_->seek(left + by, Whence::BEG) ||
+          out_->write(chunk) != n) {
+        return fault("cannot move the media data to make room for the movie box");
+      }
+    }
+    pos_ += by;
+    return out_->seek(pos_, Whence::BEG) || fault("cannot seek to the end of the output");
+  }
+
   auto pos() const -> int64_t { return pos_; }
   auto canSeek() const -> bool { return out_ && out_->canSeek(); }
+  // Whether what was written can be moved in place rather than held back until it can go out.
+  auto canReadBack() const -> bool { return out_ && out_->canSeek() && out_->canRead(); }
   auto failed() const -> bool { return failed_; }
   void flush() {
     if (out_) out_->flush();
   }
+
+private:
+  auto fault(std::string_view what) -> bool {
+    failed_ = true;
+    log(OM_CATEGORY_MUXER, OM_LEVEL_ERROR, "MP4 muxer: {}", what);
+    return false;
+  }
 };
 
-// Bytes held back until the boxes that go ahead of them are known: in memory up to a limit,
-// past it in a temporary file.
+// A scratch file that goes away when closed. Windows' tmpfile() is deprecated there and, by
+// Microsoft's documentation, makes the file in the root of the drive, which a user may not be
+// allowed to write: there it is made in the temporary directory instead.
+auto openTemporaryFile() -> std::FILE* {
+#if defined(_WIN32)
+  std::error_code error;
+  const std::filesystem::path dir = std::filesystem::temp_directory_path(error);
+  if (error) return nullptr;
+  static std::atomic<uint32_t> counter {0};
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    const std::filesystem::path path =
+        dir / std::format(L"openmedia-{}-{}.tmp", _getpid(), counter.fetch_add(1));
+    int fd = -1;
+    const errno_t opened = _wsopen_s(&fd, path.c_str(),
+                                     _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_TEMPORARY | _O_SHORT_LIVED,
+                                     _SH_DENYRW, _S_IREAD | _S_IWRITE);
+    if (opened == 0) {
+      if (std::FILE* file = _fdopen(fd, "w+b")) return file;
+      _close(fd);
+      return nullptr;
+    }
+    if (opened != EEXIST) return nullptr;
+  }
+  return nullptr;
+#else
+  return std::tmpfile();
+#endif
+}
+
+// Bytes held back until the boxes that go ahead of them are known, for an output that cannot be
+// read back to move them in place: in memory up to a limit, past it in a temporary file.
 class Staging {
   std::vector<uint8_t> memory_;
   std::FILE* file_ = nullptr;
@@ -250,7 +321,7 @@ public:
       memory_.insert(memory_.end(), data.begin(), data.end());
     } else {
       if (!file_) {
-        file_ = std::tmpfile();
+        file_ = openTemporaryFile();
         if (!file_ || (!memory_.empty() && std::fwrite(memory_.data(), 1, memory_.size(), file_) != memory_.size())) {
           log(OM_CATEGORY_MUXER, OM_LEVEL_ERROR, "MP4 muxer: cannot create a temporary file to stage media data in");
           failed_ = true;
@@ -712,24 +783,6 @@ auto coverType(std::span<const uint8_t> d) -> uint32_t {
   if (d.size() >= 4 && d[0] == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G') return 14;
   if (d.size() >= 2 && d[0] == 'B' && d[1] == 'M') return 27;
   return 13;
-}
-
-// Days since 1970-01-01, Howard Hinnant's algorithm.
-auto daysFromCivil(int64_t y, unsigned m, unsigned d) -> int64_t {
-  y -= m <= 2;
-  const int64_t era = (y >= 0 ? y : y - 399) / 400;
-  const auto yoe = static_cast<unsigned>(y - era * 400);
-  const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-  return era * 146097 + static_cast<int64_t>(doe) - 719468;
-}
-
-// "YYYY-MM-DDTHH:MM:SS" as UTC seconds since the Unix epoch.
-auto parseIsoTime(const std::string& s) -> std::optional<int64_t> {
-  int y = 0, mo = 0, d = 0, h = 0, mi = 0, sec = 0;
-  if (std::sscanf(s.c_str(), "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &sec) < 3) return std::nullopt;
-  if (mo < 1 || mo > 12 || d < 1 || d > 31) return std::nullopt;
-  return daysFromCivil(y, static_cast<unsigned>(mo), static_cast<unsigned>(d)) * 86400 + h * 3600 + mi * 60 + sec;
 }
 
 // Frames of reordering a stream without decode times is allowed: H.264's largest DPB.
@@ -1339,7 +1392,7 @@ void BMFFMuxer::start() {
   int64_t unix_time = 0;
   if (options_.creation_time) {
     unix_time = *options_.creation_time;
-  } else if (const auto parsed = parseIsoTime(metadata_.getString(CREATION_TIME))) {
+  } else if (const auto parsed = date_time::parseIso8601Utc(metadata_.getString(CREATION_TIME))) {
     unix_time = *parsed;
   } else {
     unix_time = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -1382,12 +1435,17 @@ void BMFFMuxer::start() {
     if (brand_ == Brand::CMAF && tracks_.size() > 1) {
       log(OM_CATEGORY_MUXER, OM_LEVEL_WARNING, "MP4 muxer: a CMAF track file holds one track; this one has {}", tracks_.size());
     }
-    if (options_.segment_index == SegmentIndex::GLOBAL) staging_ = std::make_unique<Staging>(options_.staging_limit);
+    // The sidx goes ahead of the segments: written straight out, they are moved behind it at the end.
+    if (options_.segment_index == SegmentIndex::GLOBAL && !sink_.canReadBack()) {
+      staging_ = std::make_unique<Staging>(options_.staging_limit);
+    }
     tfra_.resize(tracks_.size());
     return;
   }
 
-  if (options_.faststart) {
+  // An output that can be read back takes the media data as usual, and finalize() moves it behind
+  // the moov.
+  if (options_.faststart && !sink_.canReadBack()) {
     staging_ = std::make_unique<Staging>(options_.staging_limit);
     return;
   }
@@ -2249,6 +2307,33 @@ auto BMFFMuxer::finalizeProgressive() -> OMError {
       pad.u32(options_.moov_padding + 8).u32(fourcc("free")).zeros(options_.moov_padding);
       sink_.write(pad.view());
     }
+  } else if (!staging_) {
+    // ftyp, the free + mdat headers and the media are out. The moov goes in after the ftyp and
+    // the media moves up behind it.
+    const int64_t media_at = mdat_header_at_ + 16;
+    const bool large = media_bytes_ + 8 > UINT32_MAX;
+    const int64_t mdat_header = large ? 16 : 8;
+    const int64_t pad = options_.moov_padding ? options_.moov_padding + 8 : 0;
+    MoovContext ctx;
+    ctx.moov_offset = mdat_header_at_;
+    std::vector<uint8_t> moov;
+    int64_t base = mdat_header_at_ + mdat_header + pad;
+    for (int round = 0; round < 4; ++round) {
+      ctx.payload_base = base;
+      ctx.co64 = static_cast<uint64_t>(base) + media_bytes_ > UINT32_MAX;
+      moov = buildMoov(ctx);
+      const int64_t next = mdat_header_at_ + static_cast<int64_t>(moov.size()) + mdat_header + pad;
+      if (next == base) break;
+      base = next;
+    }
+    BoxWriter head;
+    head.bytes(moov);
+    if (pad) head.u32(static_cast<uint32_t>(pad)).u32(fourcc("free")).zeros(static_cast<size_t>(pad - 8));
+    if (large) head.u32(1).u32(fourcc("mdat")).u64(media_bytes_ + 16);
+    else head.u32(static_cast<uint32_t>(media_bytes_ + 8)).u32(fourcc("mdat"));
+    if (!sink_.shift(media_at, base - media_at) || !sink_.patch(mdat_header_at_, head.view())) {
+      return fail(OM_IO_WRITE_FAILED, "moving the media data behind the moov failed");
+    }
   } else {
     const auto head = ftyp();
     const bool large = media_bytes_ + 8 > UINT32_MAX;
@@ -2586,7 +2671,8 @@ auto BMFFMuxer::finalizeFragmented() -> OMError {
   auto base = static_cast<uint64_t>(fragments_base_);
   if (options_.segment_index == SegmentIndex::GLOBAL) {
     // The init segment, one sidx over every segment, then the segments.
-    sink_.write(buildInit(duration, nullptr));
+    BoxWriter head;
+    head.bytes(buildInit(duration, nullptr));
     if (leading_) {
       BoxWriter s;
       s.beginFull(fourcc("sidx"), 1);
@@ -2601,10 +2687,20 @@ auto BMFFMuxer::finalizeFragmented() -> OMError {
         s.u32(seg.sap ? 0x90000000u : 0u);
       }
       s.end();
-      sink_.write(s.view());
+      head.bytes(s.view());
     }
-    base = static_cast<uint64_t>(sink_.pos());
-    if (!staging_->copyTo(sink_)) return fail(OM_IO_WRITE_FAILED, "copying the staged fragments failed");
+    if (staging_) {
+      sink_.write(head.view());
+      base = static_cast<uint64_t>(sink_.pos());
+      if (!staging_->copyTo(sink_)) return fail(OM_IO_WRITE_FAILED, "copying the staged fragments failed");
+    } else {
+      // The segments went out from fragments_base_: they move up behind the header.
+      const auto head_size = static_cast<int64_t>(head.size());
+      if (!sink_.shift(fragments_base_, head_size) || !sink_.patch(fragments_base_, head.view())) {
+        return fail(OM_IO_WRITE_FAILED, "moving the segments behind the sidx failed");
+      }
+      base = static_cast<uint64_t>(fragments_base_ + head_size);
+    }
   } else if (mehd_at_ >= 0) {
     uint8_t value[8];
     store_u64_be(value, static_cast<uint64_t>(std::max<int64_t>(duration, 0)));
@@ -3243,7 +3339,8 @@ void BMFFMuxer::writeSampleEncryption(BoxWriter& w, const MuxTrack& t, std::span
   const bool clear_samples = std::ranges::any_of(records, [](const SampleRecord& r) { return r.crypto < 0; });
   size_t clear_group = 0;
   if (clear_samples) {
-    const auto it = std::ranges::find(groups, CencKey {});
+    // find_if: MSVC's std::find takes CencKey for a word to compare and fails to compile.
+    const auto it = std::ranges::find_if(groups, [](const CencKey& k) { return k == CencKey {}; });
     if (it == groups.end()) {
       groups.push_back(CencKey {});
       clear_group = groups.size();

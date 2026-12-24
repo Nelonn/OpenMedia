@@ -32,11 +32,14 @@ constexpr Key FRAGMENT_MAX_BYTES = "fragment_max_bytes";
 // FRAGMENTED, segments that start `styp`, and negative composition offsets.
 constexpr Key MP4_BRAND = "mp4.brand";
 
-// bool - `moov` ahead of `mdat`, so playback can start before the whole file is in. The payload is
-// staged in memory and past MP4_STAGING_MEMORY_LIMIT in a temporary file, and written behind the
-// `moov` in one pass at finalize(). Always on for an output that cannot seek.
+// bool - `moov` ahead of `mdat`, so playback can start before the whole file is in. Always on for
+// an output that cannot seek. On an output that can read back what it wrote (OutputStream::canRead,
+// as a file does) the media goes out as usual and finalize() moves it up behind the `moov`, as
+// FFmpeg does. Any other output gets the media staged in memory and, past
+// MP4_STAGING_MEMORY_LIMIT, in a temporary file, all written behind the `moov` at finalize().
 constexpr Key MP4_FASTSTART = "mp4.faststart";
-// int64 - Bytes MP4_FASTSTART (and a GLOBAL segment index) may stage in memory. Default 64 MiB.
+// int64 - Bytes MP4_FASTSTART (and a GLOBAL segment index) may stage in memory on an output that
+// cannot be read back. Default 64 MiB.
 constexpr Key MP4_STAGING_MEMORY_LIMIT = "mp4.staging_memory_limit";
 // int64 - Bytes of `free` space left after `moov`, for tools that edit tags in place.
 constexpr Key MP4_MOOV_PADDING = "mp4.moov_padding";
@@ -50,7 +53,7 @@ constexpr Key MP4_MAX_INTERLEAVE_DELTA_US = "mp4.max_interleave_delta_us";
 
 // string - "none" (default), "segment": a `sidx` ahead of every segment, as DASH live streams have
 // it, or "global": one `sidx` after `moov` listing every segment, the DASH on-demand profile,
-// which stages the segments like MP4_FASTSTART.
+// whose segments are moved or staged behind it like the media of MP4_FASTSTART.
 constexpr Key MP4_SEGMENT_INDEX = "mp4.segment_index";
 // bool - Every fragment starts a segment of its own with a `styp` box. On for CMAF.
 constexpr Key MP4_WRITE_STYP = "mp4.write_styp";

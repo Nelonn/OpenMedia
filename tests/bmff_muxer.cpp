@@ -1,6 +1,6 @@
 // The ISO BMFF muxer, checked by reading what it writes back through the library's own
 // demuxers: every packet's bytes and timing, gapless trimming, tags, chapters and the encryption
-// records, for progressive, fast-start and fragmented files alike; Opus's OpusHead through dOps,
+// records, for progressive, fast-start (moved in place or staged) and fragmented files alike; Opus's OpusHead through dOps,
 // 24-bit PCM, the ProRes profiles' four-CCs and the DNxHD/DNxHR ones with their profiles. Also
 // the chapters of the Matroska muxer.
 //
@@ -48,15 +48,19 @@ auto readFile(const std::string& path) -> std::vector<uint8_t> {
   return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 }
 
-// An output in memory, seekable or not.
+// Bytes any MemoryOutput was asked to give back, which only moving in place does.
+size_t memory_reads = 0;
+
+// An output in memory, seekable or not, and when seekable readable back or not.
 class MemoryOutput final : public OutputStream {
   std::vector<uint8_t>& data_;
   int64_t pos_ = 0;
   bool seekable_;
+  bool readable_;
 
 public:
-  MemoryOutput(std::vector<uint8_t>& data, bool seekable)
-      : data_(data), seekable_(seekable) {}
+  MemoryOutput(std::vector<uint8_t>& data, bool seekable, bool readable = false)
+      : data_(data), seekable_(seekable), readable_(seekable && readable) {}
 
   auto write(std::span<const uint8_t> bytes) -> size_t override {
     if (static_cast<size_t>(pos_) + bytes.size() > data_.size()) data_.resize(static_cast<size_t>(pos_) + bytes.size());
@@ -75,6 +79,15 @@ public:
     return true;
   }
   auto flush() -> bool override { return true; }
+  auto canRead() const -> bool override { return readable_; }
+  auto read(std::span<uint8_t> bytes) -> size_t override {
+    if (!readable_ || static_cast<size_t>(pos_) >= data_.size()) return 0;
+    const size_t n = std::min(bytes.size(), data_.size() - static_cast<size_t>(pos_));
+    std::memcpy(bytes.data(), data_.data() + pos_, n);
+    pos_ += static_cast<int64_t>(n);
+    memory_reads += n;
+    return n;
+  }
 };
 
 struct Media {
@@ -109,6 +122,8 @@ struct MuxSetup {
   Dictionary metadata;
   std::vector<Chapter> chapters;
   bool seekable = true;
+  // Lets the muxer read back what it wrote, to move the media in place rather than stage it.
+  bool readable = false;
   // Called on every packet before it goes in.
   void (*touch)(Packet&, size_t) = nullptr;
 };
@@ -122,7 +137,7 @@ auto mux(const FormatRegistry& formats, OMContainerId container, const Media& so
     return {};
   }
   if (muxer->setOptions(setup.options) != OM_SUCCESS) fail(name + ": options refused");
-  if (muxer->open(std::make_unique<MemoryOutput>(out, setup.seekable)) != OM_SUCCESS) {
+  if (muxer->open(std::make_unique<MemoryOutput>(out, setup.seekable, setup.readable)) != OM_SUCCESS) {
     fail(name + ": does not open for writing");
     return {};
   }
@@ -358,11 +373,12 @@ void matroskaChapters(const FormatRegistry& formats, const std::string& dir) {
 
 // One track of made-up packets through a muxer, read back.
 auto muxPackets(const FormatRegistry& formats, OMContainerId container, const Dictionary& options, const Track& track,
-                const std::vector<std::vector<uint8_t>>& payloads, int64_t duration, const std::string& name)
-    -> std::optional<Media> {
+                const std::vector<std::vector<uint8_t>>& payloads, int64_t duration, const std::string& name,
+                bool readable = false) -> std::optional<Media> {
   std::vector<uint8_t> out;
   auto muxer = formats.createEncoder(container);
-  if (!muxer || muxer->setOptions(options) != OM_SUCCESS || muxer->open(std::make_unique<MemoryOutput>(out, true)) != OM_SUCCESS) {
+  if (!muxer || muxer->setOptions(options) != OM_SUCCESS ||
+      muxer->open(std::make_unique<MemoryOutput>(out, true, readable)) != OM_SUCCESS) {
     fail(name + ": does not open for writing");
     return std::nullopt;
   }
@@ -483,6 +499,71 @@ void vc3Profiles(const FormatRegistry& formats) {
   }
 }
 
+// faststart and a global sidx on an output that can be read back: the media goes out at once and
+// moves up behind the boxes ahead of it, which must give the very file staging it gives.
+void inPlaceMatchesStaged(const FormatRegistry& formats, const std::string& dir) {
+  const auto aac = demux(formats, OM_CONTAINER_MP4, readFile(dir + "/loudness_tags.m4a"), "in-place source");
+  if (!aac) return;
+  struct Variant {
+    const char* name;
+    bool fragmented;
+    int64_t moov_padding;
+  };
+  for (const Variant v : {Variant {"faststart", false, 0}, Variant {"faststart+padding", false, 4096},
+                          Variant {"fragmented+sidx", true, 0}}) {
+    const std::string name = std::string("in place ") + v.name;
+    MuxSetup setup;
+    setup.metadata = aac->demuxer->metadata();
+    setup.chapters = CHAPTERS;
+    if (v.fragmented) {
+      setup.options.setBool(muxer_option::FRAGMENTED, true);
+      setup.options.setString(muxer_option::MP4_SEGMENT_INDEX, std::string_view("global"));
+    } else {
+      setup.options.setBool(muxer_option::MP4_FASTSTART, true);
+    }
+    if (v.moov_padding) setup.options.setInt64(muxer_option::MP4_MOOV_PADDING, v.moov_padding);
+    const auto staged = mux(formats, OM_CONTAINER_MP4, *aac, setup, name + " staged");
+    setup.readable = true;
+    memory_reads = 0;
+    auto moved = mux(formats, OM_CONTAINER_MP4, *aac, setup, name);
+    if (staged.empty() || moved.empty()) continue;
+    if (memory_reads == 0) fail(name + ": nothing was moved in place");
+    if (moved != staged) fail(name + ": differs from the staged file");
+    const auto out = demux(formats, OM_CONTAINER_MP4, std::move(moved), name);
+    if (out) expectSamePackets(*aac, *out, name);
+  }
+
+  // More media than one block of the move, so it goes block by block from the end.
+  Track track;
+  track.format.type = OM_MEDIA_VIDEO;
+  track.format.codec_id = OM_CODEC_PRORES;
+  track.format.video.width = 1920;
+  track.format.video.height = 1080;
+  track.format.video.framerate = {24, 1};
+  track.time_base = {1, 24};
+  std::vector<std::vector<uint8_t>> payloads;
+  for (int p = 0; p < 5; ++p) {
+    std::vector<uint8_t> bytes(3'000'000 + p * 1'111);
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<uint8_t>(i * 131 + p * 7 + (i >> 16));
+    payloads.push_back(std::move(bytes));
+  }
+  Dictionary options;
+  options.setBool(muxer_option::MP4_FASTSTART, true);
+  options.setInt64(muxer_option::MP4_STAGING_MEMORY_LIMIT, 1 << 20); // the staged one goes to a file
+  const auto staged = muxPackets(formats, OM_CONTAINER_MOV, options, track, payloads, 1, "in place big staged");
+  memory_reads = 0;
+  const auto moved = muxPackets(formats, OM_CONTAINER_MOV, options, track, payloads, 1, "in place big", true);
+  if (!staged || !moved) return;
+  // Everything once over, the media and the headers it came behind.
+  if (memory_reads < 15'000'000) fail("in place big: read back " + std::to_string(memory_reads) + " bytes");
+  if (moved->bytes != staged->bytes) fail("in place big: differs from the staged file");
+  if (!(boxAt(moved->bytes, "moov") < boxAt(moved->bytes, "mdat"))) fail("in place big: moov does not come first");
+  expectEqual("in place big: packets", static_cast<int64_t>(moved->packets.size()), static_cast<int64_t>(payloads.size()));
+  for (size_t i = 0; i < moved->packets.size() && i < payloads.size(); ++i) {
+    if (!std::ranges::equal(moved->packets[i].bytes, payloads[i])) fail("in place big: packet " + std::to_string(i) + " changed");
+  }
+}
+
 auto main(int argc, char** argv) -> int {
   if (argc < 2) {
     std::fprintf(stderr, "usage: %s <tests/data>\n", argv[0]);
@@ -500,6 +581,7 @@ auto main(int argc, char** argv) -> int {
   pcm24(formats);
   proresProfiles(formats);
   vc3Profiles(formats);
+  inPlaceMatchesStaged(formats, dir);
 
   if (failures) {
     std::fprintf(stderr, "%d failure(s)\n", failures);

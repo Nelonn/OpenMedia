@@ -2481,15 +2481,9 @@ private:
         info->set_writing_app(encoder.c_str());
       }
       // DateUTC counts nanoseconds from 2001-01-01.
-      int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
-      const std::string created = metadata_.getString(CREATION_TIME);
-      if (std::sscanf(created.c_str(), "%d-%d-%dT%d:%d:%d", &year, &month, &day, &hour, &minute, &second) >= 3 &&
-          month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-        const std::chrono::sys_days date = std::chrono::year_month_day {
-            std::chrono::year(year), std::chrono::month(static_cast<unsigned>(month)), std::chrono::day(static_cast<unsigned>(day))};
-        const int64_t unix_seconds = date.time_since_epoch().count() * 86400LL + hour * 3600 + minute * 60 + second;
+      if (const auto unix_seconds = date_time::parseIso8601Utc(metadata_.getString(CREATION_TIME))) {
         constexpr int64_t EPOCH_2001_UNIX = 978'307'200LL;
-        info->set_date_utc((unix_seconds - EPOCH_2001_UNIX) * 1'000'000'000LL);
+        info->set_date_utc((*unix_seconds - EPOCH_2001_UNIX) * 1'000'000'000LL);
       }
     }
 

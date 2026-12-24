@@ -182,16 +182,17 @@ auto InputStream::createMemoryStream(std::span<const uint8_t> data) noexcept -> 
 
 class FileOutputStream final : public OutputStream {
 private:
-  std::ofstream file_stream_;
+  // Read and write, so the muxers can move what they wrote.
+  std::fstream file_stream_;
   bool is_open_;
 
 public:
   explicit FileOutputStream(const std::string& filename)
       : is_open_(false) {
 #if defined(_WIN32) && !defined(__MINGW32__)
-    file_stream_.open(utf8_to_wstring(filename), std::ios::out | std::ios::binary | std::ios::trunc);
+    file_stream_.open(utf8_to_wstring(filename), std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
 #else
-    file_stream_.open(filename, std::ios::out | std::ios::binary | std::ios::trunc);
+    file_stream_.open(filename, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
 #endif
     if (file_stream_.is_open()) {
       is_open_ = true;
@@ -215,7 +216,7 @@ public:
 
   auto tell() const -> int64_t override {
     if (!is_open_) return -1;
-    return static_cast<int64_t>(const_cast<std::ofstream&>(file_stream_).tellp());
+    return static_cast<int64_t>(const_cast<std::fstream&>(file_stream_).tellp());
   }
 
   auto isValid() const -> bool override {
@@ -252,6 +253,20 @@ public:
     if (!is_open_) return false;
     file_stream_.flush();
     return file_stream_.good();
+  }
+
+  auto canRead() const -> bool override {
+    return is_open_;
+  }
+
+  // One position serves reading and writing; seek() goes between the two.
+  auto read(std::span<uint8_t> data) -> size_t override {
+    if (!is_open_ || data.empty()) return 0;
+    file_stream_.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    const auto n = static_cast<size_t>(file_stream_.gcount());
+    // Reading up to the end is no fault of the stream: let the next seek() and write() go on.
+    if (file_stream_.eof()) file_stream_.clear();
+    return n;
   }
 };
 
