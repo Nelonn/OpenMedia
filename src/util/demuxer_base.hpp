@@ -13,6 +13,7 @@ protected:
   std::unique_ptr<InputStream> input_;
   std::vector<Track> tracks_;
   Dictionary metadata_;
+  std::vector<Chapter> chapters_;
 
 public:
   BaseDemuxer() = default;
@@ -22,6 +23,7 @@ public:
     input_.reset();
     tracks_.clear();
     metadata_.clear();
+    chapters_.clear();
   }
 
   auto tracks() const -> const std::vector<Track>& override {
@@ -30,6 +32,10 @@ public:
 
   auto metadata() const -> const Dictionary& override {
     return metadata_;
+  }
+
+  auto chapters() const -> const std::vector<Chapter>& override {
+    return chapters_;
   }
 };
 

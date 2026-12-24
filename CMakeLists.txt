@@ -48,6 +48,7 @@ target_sources(OpenMedia PRIVATE
         include/openmedia/media.h
         include/openmedia/media.hpp
         include/openmedia/metadata_keys.hpp
+        include/openmedia/muxer_options.hpp
         include/openmedia/packet.hpp
         include/openmedia/result.hpp
         include/openmedia/spdif.hpp
@@ -76,6 +77,11 @@ target_sources(OpenMedia PRIVATE
         src/bitstream_filter.hpp
         src/bmff_demuxer.cpp
         src/bmff_fragment.hpp
+        src/bmff_muxer.cpp
+        src/bmff/box_writer.hpp
+        src/bmff/codec_config.cpp
+        src/bmff/codec_config.hpp
+        src/bmff/muxer.hpp
         src/segment_reader.hpp
         src/buffer.cpp
         src/codec_defs.cpp

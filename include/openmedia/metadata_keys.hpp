@@ -84,6 +84,11 @@ constexpr Key ENCODER_DELAY = "encoder_delay";
 // track's duration counts them.
 constexpr Key ENCODER_PADDING = "encoder_padding";
 
+// int32 - Clockwise rotation a video track is to be displayed with, in degrees: 0, 90, 180 or 270
+constexpr Key ROTATION = "rotation";
+// string - SMPTE timecode of the first frame, "HH:MM:SS:FF", or "HH:MM:SS;FF" for drop-frame
+constexpr Key TIMECODE = "timecode";
+
 // binary - Cover artwork, in whatever format the file stored it
 constexpr Key COVER_ART = "cover_art";
 // string - Media type of COVER_ART, e.g. "image/jpeg"

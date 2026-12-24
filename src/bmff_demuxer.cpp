@@ -1,3 +1,4 @@
+#include <bmff/muxer.hpp>
 #include <algorithm>
 #include <numeric>
 #include <annexb.hpp>
@@ -713,6 +714,8 @@ struct BMFFTrack {
   std::vector<CTTSEntry> ctts_entries;
   std::vector<ELSTEntry> elst_entries;
   std::vector<Sample> samples;
+  // Track ids of QuickTime chapter tracks, from `tref/chap`.
+  std::vector<uint32_t> chapter_refs;
 
   // Only means the samples take the crypto path: a clear lead or 'seig' override decides per sample.
   auto hasCrypto() const -> bool { return !crypto.keys.empty(); }
@@ -753,6 +756,21 @@ inline void parseTkhd(std::span<const uint8_t> body, BMFFTrack& track) {
   r.skip(3);
   r.skip(version == 1 ? 16 : 8);
   track.track.id = static_cast<int32_t>(r.u32be());
+
+  // The display matrix, as far as it turns the picture by a quarter: a b / c d in 16.16.
+  r.skip(4 + (version == 1 ? 8 : 4) + 8 + 8); // reserved, duration, reserved, layer..volume
+  const auto a = static_cast<int32_t>(r.u32be());
+  const auto b = static_cast<int32_t>(r.u32be());
+  r.skip(4);
+  const auto c = static_cast<int32_t>(r.u32be());
+  const auto d = static_cast<int32_t>(r.u32be());
+  if (!r.ok()) return;
+  constexpr int32_t ONE = 0x10000;
+  int32_t rotation = 0;
+  if (a == 0 && d == 0 && b == ONE && c == -ONE) rotation = 90;
+  else if (a == -ONE && d == -ONE && b == 0 && c == 0) rotation = 180;
+  else if (a == 0 && d == 0 && b == -ONE && c == ONE) rotation = 270;
+  if (rotation) track.track.metadata.setInt32(ROTATION, rotation);
 }
 
 inline void parseMdhd(std::span<const uint8_t> body, BMFFTrack& track) {
@@ -1940,6 +1958,8 @@ class BMFFDemuxer final : public BaseDemuxer {
   SampleEntryKind current_entry_kind_ = SampleEntryKind::None;
   bool pcm_little_endian_ = false;
   bool in_udta_ = false;
+  uint32_t current_entry_fmt_ = 0;
+  std::vector<Chapter> chpl_chapters_; // Nero's, used when there is no chapter track
   bool in_ilst_ = false;
   bool in_meta_ = false;
   uint32_t movie_timescale_ = 0;
@@ -2036,6 +2056,7 @@ public:
     in_udta_ = false;
     in_ilst_ = false;
     in_meta_ = false;
+    chpl_chapters_.clear();
     current_sample_index_ = 0;
     current_moof_offset_ = 0;
     segment_open_ = false;
@@ -2076,6 +2097,7 @@ public:
     }
 
     extractMetaItemAttachments(stream_size);
+    extractChapters();
     publishTracks(/*require_samples=*/true);
     // `fatal_` alone is no verdict: a truncated file still yields every track it described.
     if (tracks_.empty()) {
@@ -3419,6 +3441,9 @@ private:
         current_track_slot_ = saved_slot;
         return;
       }
+      case ATOM('t', 'r', 'e', 'f'):
+        parseBoxes(pos, pos + size);
+        return;
       case ATOM('u', 'd', 't', 'a'): {
         const bool saved = in_udta_;
         in_udta_ = true;
@@ -3529,9 +3554,43 @@ private:
       return;
     }
 
+    if (type == ATOM('c', 'h', 'p', 'l') && in_udta_ && !currentTrack()) {
+      parseChpl(body);
+      return;
+    }
+
     BMFFTrack* current = currentTrack();
     if (!current) return;
     auto& track = *current;
+
+    if (in_udta_ && !in_meta_) {
+      switch (type) {
+        // A track's name, as plain text to the end of the box.
+        case ATOM('n', 'a', 'm', 'e'): {
+          std::string name(reinterpret_cast<const char*>(body.data()), body.size());
+          while (!name.empty() && name.back() == '\0') name.pop_back();
+          if (!name.empty() && !track.track.metadata.contains(TITLE)) track.track.metadata.setString(TITLE, name);
+          return;
+        }
+        // Roles in the DASH scheme: what the track is for.
+        case ATOM('k', 'i', 'n', 'd'): {
+          if (body.size() < 5) return;
+          const std::string_view text(reinterpret_cast<const char*>(body.data()) + 4, body.size() - 4);
+          const size_t nul = text.find('\0');
+          if (nul == std::string_view::npos || text.substr(0, nul) != "urn:mpeg:dash:role:2011") return;
+          std::string_view value = text.substr(nul + 1);
+          value = value.substr(0, value.find('\0'));
+          if (value == "commentary") track.track.disposition |= OM_DISPOSITION_COMMENT;
+          else if (value == "caption") track.track.disposition |= OM_DISPOSITION_CAPTIONS;
+          else if (value == "description") track.track.disposition |= OM_DISPOSITION_DESCRIPTIONS;
+          else if (value == "dub") track.track.disposition |= OM_DISPOSITION_DUB;
+          else if (value == "forced-subtitle") track.track.disposition |= OM_DISPOSITION_FORCED;
+          else if (value == "main") track.track.disposition |= OM_DISPOSITION_ORIGINAL;
+          return;
+        }
+        default: break;
+      }
+    }
 
     switch (type) {
       // Track structure
@@ -3600,6 +3659,30 @@ private:
         break;
 
       case ATOM('d', 'f', 'L', 'a'): parseDfla(body, track); break;
+
+      // ISO 23003-5 PCM: the layout in the configuration rather than the four-CC.
+      case ATOM('p', 'c', 'm', 'C'):
+        if (body.size() >= 6 && (current_entry_fmt_ == ATOM('i', 'p', 'c', 'm') || current_entry_fmt_ == ATOM('f', 'p', 'c', 'm'))) {
+          const bool little = (body[4] & 1) != 0;
+          const uint8_t bits = body[5];
+          OMCodecId codec = OM_CODEC_NONE;
+          if (current_entry_fmt_ == ATOM('f', 'p', 'c', 'm')) {
+            if (little && bits == 32) codec = OM_CODEC_PCM_F32LE;
+            else if (little && bits == 64) codec = OM_CODEC_PCM_F64LE;
+          } else if (bits == 16) {
+            codec = little ? OM_CODEC_PCM_S16LE : OM_CODEC_PCM_S16BE;
+          } else if (bits == 32) {
+            codec = little ? OM_CODEC_PCM_S32LE : OM_CODEC_PCM_S32BE;
+          }
+          track.track.format.codec_id = codec;
+          track.track.format.audio.bit_depth = bits;
+        }
+        break;
+
+      // The QuickTime chapter track this one shows chapters from.
+      case ATOM('c', 'h', 'a', 'p'):
+        for (size_t at = 0; at + 4 <= body.size(); at += 4) track.chapter_refs.push_back(load_u32_be(body.data() + at));
+        break;
 
       // Decrypting is the caller's; this demuxer owes it the scheme, key id, IVs and ranges.
       case ATOM('s', 'c', 'h', 'm'):
@@ -3955,6 +4038,12 @@ private:
       return audio(OM_CODEC_DTS, SampleEntryKind::OtherAudio, true);
     }
     if (isPcmVariant(fmt)) return parsePcmSampleEntry(fmt, entry_pos, entry_end, st);
+    if (fmt == ATOM('i', 'p', 'c', 'm') || fmt == ATOM('f', 'p', 'c', 'm')) {
+      current_entry_fmt_ = fmt;
+      const bool ok = audio(OM_CODEC_NONE, SampleEntryKind::OtherAudio, true);
+      current_entry_fmt_ = 0;
+      return ok;
+    }
 
     // Re-read under its real codec so the caller can refuse a fully described track.
     if (isEncryptedEntry(fmt)) {
@@ -4026,6 +4115,53 @@ private:
     }
 
     return false; // unrecognised four-CC: try the next entry
+  }
+
+  // Nero chapters: start times in 100 ns, titles of a byte's length each.
+  void parseChpl(std::span<const uint8_t> body) {
+    ByteReader r(body);
+    const uint8_t version = r.u8();
+    r.skip(3);
+    if (version >= 1) r.skip(4);
+    const uint32_t count = r.u8();
+    std::vector<Chapter> chapters;
+    for (uint32_t i = 0; i < count && r.ok(); ++i) {
+      const auto start = static_cast<int64_t>(r.u64be());
+      const uint32_t length = r.u8();
+      const auto title = r.bytes(length);
+      if (!r.ok()) break;
+      chapters.push_back({start / 10, -1, std::string(reinterpret_cast<const char*>(title.data()), title.size())});
+    }
+    for (size_t i = 0; i + 1 < chapters.size(); ++i) chapters[i].end_us = chapters[i + 1].start_us;
+    chpl_chapters_ = std::move(chapters);
+  }
+
+  // Chapters out of the QuickTime chapter tracks the other tracks point at, which are no tracks
+  // of their own then; else Nero's.
+  void extractChapters() {
+    std::vector<uint32_t> ids;
+    for (const auto& t : bmff_tracks_) ids.insert(ids.end(), t.chapter_refs.begin(), t.chapter_refs.end());
+    for (const uint32_t id : ids) {
+      BMFFTrack* ct = findTrackById(id);
+      if (!ct || ct->handler == 0) continue;
+      ct->track.format.type = OM_MEDIA_NONE;
+      if (!chapters_.empty()) continue;
+      for (const Sample& sample : ct->samples) {
+        if (sample.size < 2 || sample.size > 64 * 1024) continue;
+        std::vector<uint8_t> data(sample.size);
+        if (!random_.read(static_cast<size_t>(sample.offset), data.data(), data.size())) continue;
+        const size_t length = std::min<size_t>(load_u16_be(data.data()), data.size() - 2);
+        const auto text = std::span<const uint8_t>(data).subspan(2, length);
+        std::string title;
+        if (text.size() >= 2 && text[0] == 0xFE && text[1] == 0xFF) title = utf16BeToUtf8(text.subspan(2));
+        else title.assign(reinterpret_cast<const char*>(text.data()), text.size());
+        if (title.empty()) continue; // an untitled stretch between chapters
+        const int64_t start = toNanoseconds(sample.pts, ct->timescale) / 1000;
+        const int64_t end = toNanoseconds(sample.pts + sample.duration, ct->timescale) / 1000;
+        chapters_.push_back({start, end, std::move(title)});
+      }
+    }
+    if (chapters_.empty()) chapters_ = chpl_chapters_;
   }
 
   // Under `moov/udta` tags describe the file; under `moov/trak/udta`, that track.
@@ -4420,7 +4556,23 @@ const FormatDescriptor FORMAT_BMFF = {
     .name = "bmff",
     .long_name = "ISO Base Media File Format",
     .demuxer_factory = [] { return std::make_unique<BMFFDemuxer>(); },
-    .muxer_factory = {},
+    .muxer_factory = [] { return createBMFFMuxer(); },
+};
+
+const FormatDescriptor FORMAT_BMFF_MOV = {
+    .container_id = OM_CONTAINER_MOV,
+    .name = "mov",
+    .long_name = "QuickTime File Format",
+    .demuxer_factory = [] { return std::make_unique<BMFFDemuxer>(); },
+    .muxer_factory = [] { return createBMFFMuxer("mov"); },
+};
+
+const FormatDescriptor FORMAT_BMFF_M4A = {
+    .container_id = OM_CONTAINER_M4A,
+    .name = "m4a",
+    .long_name = "MPEG-4 Audio",
+    .demuxer_factory = [] { return std::make_unique<BMFFDemuxer>(); },
+    .muxer_factory = [] { return createBMFFMuxer("m4a"); },
 };
 
 } // namespace openmedia

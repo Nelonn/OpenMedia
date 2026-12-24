@@ -73,6 +73,8 @@ void registerBuiltInFormats(FormatRegistry* registry) noexcept {
 
   // Container formats
   registry->registerFormat(&FORMAT_BMFF);
+  registry->registerFormat(&FORMAT_BMFF_MOV);
+  registry->registerFormat(&FORMAT_BMFF_M4A);
 #if defined(OPENMEDIA_STREAMING)
   registry->registerFormat(&FORMAT_DASH);
   registry->registerFormat(&FORMAT_HLS);

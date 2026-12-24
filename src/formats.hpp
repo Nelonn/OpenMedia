@@ -5,6 +5,8 @@
 namespace openmedia {
 
 extern const FormatDescriptor FORMAT_BMFF;
+extern const FormatDescriptor FORMAT_BMFF_MOV;
+extern const FormatDescriptor FORMAT_BMFF_M4A;
 extern const FormatDescriptor FORMAT_DASH;
 extern const FormatDescriptor FORMAT_HLS;
 extern const FormatDescriptor FORMAT_MATROSKA;

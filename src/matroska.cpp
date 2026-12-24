@@ -20,6 +20,8 @@
 #include <openmedia/track.hpp>
 #include <openmedia/video.hpp>
 #include <openmedia/metadata_keys.hpp>
+#include <chrono>
+#include <cstdio>
 #include <span>
 #include <util/color_codes.hpp>
 #include <util/date_time.hpp>
@@ -318,6 +320,7 @@ public:
     parseSegmentInfoMetadata();
     parseTagsMetadata();
     parseAttachments();
+    parseChapters();
 
     if (const mkvparser::SegmentInfo* info = segment_->GetInfo()) {
       const long long duration_ns = info->GetDuration();
@@ -1121,6 +1124,32 @@ private:
     }
   }
 
+  // The first edition's chapters, by their first display's title.
+  void parseChapters() {
+    const mkvparser::Chapters* chapters = segment_->GetChapters();
+    if (!chapters || chapters->GetEditionCount() < 1) return;
+    const mkvparser::Chapters::Edition* edition = chapters->GetEdition(0);
+    if (!edition) return;
+    for (int i = 0; i < edition->GetAtomCount(); ++i) {
+      const mkvparser::Chapters::Atom* atom = edition->GetAtom(i);
+      if (!atom) continue;
+      Chapter chapter;
+      // Plain nanoseconds, whatever the timecode scale; mkvparser's GetStartTime() would scale them.
+      const long long start = atom->GetStartTimecode();
+      const long long stop = atom->GetStopTimecode();
+      chapter.start_us = std::max(start, 0LL) / 1000;
+      chapter.end_us = stop > start ? stop / 1000 : -1;
+      if (atom->GetDisplayCount() > 0) {
+        if (const char* title = atom->GetDisplay(0)->GetString()) chapter.title = title;
+      }
+      chapters_.push_back(std::move(chapter));
+    }
+    std::ranges::stable_sort(chapters_, {}, &Chapter::start_us);
+    for (size_t i = 0; i + 1 < chapters_.size(); ++i) {
+      if (chapters_[i].end_us < 0) chapters_[i].end_us = chapters_[i + 1].start_us;
+    }
+  }
+
   // mkvparser parses SimpleTags but drops the targets, so the element is walked here.
   void parseTagsMetadata() {
     const mkvparser::Tags* tags = segment_->GetTags();
@@ -1528,6 +1557,10 @@ class MatroskaMuxer final : public BaseMuxer {
   int32_t next_track_index_ = 0;
   static constexpr int64_t kDefaultTimecodeScale = 1'000'000LL;
   bool writing_started_ = false;
+  // Chapters and tags go into the segment header, which libwebm writes with the first frame.
+  Dictionary metadata_;
+  std::vector<Chapter> chapters_;
+  bool header_described_ = false;
 
 public:
   MatroskaMuxer() = default;
@@ -1560,7 +1593,29 @@ public:
     opened_ = true;
     finalized_ = false;
     writing_started_ = false;
+    header_described_ = false;
+    metadata_ = {};
+    chapters_.clear();
 
+    return OM_SUCCESS;
+  }
+
+  auto setMetadata(const Dictionary& metadata) -> OMError override {
+    if (writing_started_ || finalized_) {
+      log(OM_CATEGORY_MUXER, OM_LEVEL_ERROR, "Matroska muxer: metadata goes in before the first packet");
+      return OM_COMMON_INVALID_ARGUMENT;
+    }
+    metadata_ = metadata;
+    return OM_SUCCESS;
+  }
+
+  auto setChapters(std::span<const Chapter> chapters) -> OMError override {
+    if (writing_started_ || finalized_) {
+      log(OM_CATEGORY_MUXER, OM_LEVEL_ERROR, "Matroska muxer: chapters go in before the first packet");
+      return OM_COMMON_INVALID_ARGUMENT;
+    }
+    chapters_.assign(chapters.begin(), chapters.end());
+    std::ranges::stable_sort(chapters_, {}, &Chapter::start_us);
     return OM_SUCCESS;
   }
 
@@ -1584,6 +1639,7 @@ public:
 
     if (!writing_started_) {
       log(OM_CATEGORY_MUXER, OM_LEVEL_WARNING, "Finalizing muxer without writing any frames");
+      describeHeader();
     }
 
     if (!segment_->Finalize()) {
@@ -1699,6 +1755,7 @@ public:
 
     const bool is_key = packet.is_keyframe;
 
+    describeHeader();
     if (!segment_->AddFrame(packet.bytes.data(), packet.bytes.size(),
                             track_number, timestamp_ns, is_key)) {
       log(OM_CATEGORY_MUXER, OM_LEVEL_ERROR, "Failed to add frame to Matroska segment");
@@ -1710,6 +1767,86 @@ public:
   }
 
 private:
+  // Tags, the creation date and chapters, for the header the first frame writes.
+  void describeHeader() {
+    if (header_described_) return;
+    header_described_ = true;
+
+    // libwebm's tags carry no targets, so they all describe the file.
+    static const struct {
+      const Key& key;
+      const char* name;
+    } TAGS[] = {
+        {TITLE, "TITLE"},
+        {ARTIST, "ARTIST"},
+        {ALBUM_ARTIST, "ALBUM_ARTIST"},
+        {ALBUM, "ALBUM"},
+        {GENRE, "GENRE"},
+        {DATE, "DATE_RELEASED"},
+        {COMMENT, "COMMENT"},
+        {DESCRIPTION, "DESCRIPTION"},
+        {COMPOSER, "COMPOSER"},
+        {COPYRIGHT, "COPYRIGHT"},
+        {LYRICS, "LYRICS"},
+        {PUBLISHER, "PUBLISHER"},
+        {TRACK_NUMBER, "PART_NUMBER"},
+        {TRACK_TOTAL, "TOTAL_PARTS"},
+        {BPM, "BPM"},
+        {REPLAYGAIN_TRACK_GAIN, "REPLAYGAIN_TRACK_GAIN"},
+        {REPLAYGAIN_TRACK_PEAK, "REPLAYGAIN_TRACK_PEAK"},
+        {REPLAYGAIN_ALBUM_GAIN, "REPLAYGAIN_ALBUM_GAIN"},
+        {REPLAYGAIN_ALBUM_PEAK, "REPLAYGAIN_ALBUM_PEAK"},
+        {R128_TRACK_GAIN, "R128_TRACK_GAIN"},
+        {R128_ALBUM_GAIN, "R128_ALBUM_GAIN"},
+    };
+    mkvmuxer::Tag* tag = nullptr;
+    for (const auto& entry : TAGS) {
+      const Value* value = metadata_.get(entry.key);
+      if (!value) continue;
+      const std::string text = value->toString();
+      if (text.empty()) continue;
+      if (!tag) tag = segment_->AddTag();
+      if (tag) tag->add_simple_tag(entry.name, text.c_str());
+    }
+
+    if (mkvmuxer::SegmentInfo* info = segment_->GetSegmentInfo()) {
+      if (const std::string encoder = metadata_.getString(ENCODER); !encoder.empty()) {
+        info->set_writing_app(encoder.c_str());
+      }
+      // DateUTC counts nanoseconds from 2001-01-01.
+      int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+      const std::string created = metadata_.getString(CREATION_TIME);
+      if (std::sscanf(created.c_str(), "%d-%d-%dT%d:%d:%d", &year, &month, &day, &hour, &minute, &second) >= 3 &&
+          month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        const std::chrono::sys_days date = std::chrono::year_month_day {
+            std::chrono::year(year), std::chrono::month(static_cast<unsigned>(month)), std::chrono::day(static_cast<unsigned>(day))};
+        const int64_t unix_seconds = date.time_since_epoch().count() * 86400LL + hour * 3600 + minute * 60 + second;
+        constexpr int64_t EPOCH_2001_UNIX = 978'307'200LL;
+        info->set_date_utc((unix_seconds - EPOCH_2001_UNIX) * 1'000'000'000LL);
+      }
+    }
+
+    // ChapterTimeStart and ChapterTimeEnd count plain nanoseconds, but libwebm's set_time divides
+    // by the timecode scale: with the scale at 1 for the call the times go in as they are.
+    mkvmuxer::SegmentInfo* info = segment_->GetSegmentInfo();
+    const uint64_t timecode_scale = info ? info->timecode_scale() : kDefaultTimecodeScale;
+    for (size_t i = 0; i < chapters_.size() && info; ++i) {
+      const Chapter& c = chapters_[i];
+      mkvmuxer::Chapter* chapter = segment_->AddChapter();
+      if (!chapter) break;
+      const std::string id = std::to_string(i + 1);
+      chapter->set_id(id.c_str());
+      // libwebm always writes an end: the next chapter's start, else the stated end, else the start.
+      int64_t end_us = c.end_us > c.start_us ? c.end_us : c.start_us;
+      if (i + 1 < chapters_.size() && c.end_us <= c.start_us) end_us = chapters_[i + 1].start_us;
+      const auto start_ns = static_cast<uint64_t>(std::max<int64_t>(c.start_us, 0) * 1000);
+      info->set_timecode_scale(1);
+      chapter->set_time(*segment_, start_ns, static_cast<uint64_t>(std::max<int64_t>(end_us, 0) * 1000));
+      info->set_timecode_scale(timecode_scale);
+      chapter->add_string(c.title.c_str(), nullptr, nullptr);
+    }
+  }
+
   // Mirror of applyColour on the way out: without this a remux of an HDR10
   // source would lose everything the Colour element carried.
   static void writeColour(mkvmuxer::VideoTrack* video_track, const Track& track) {

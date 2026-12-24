@@ -1,0 +1,373 @@
+// The ISO BMFF muxer, checked by reading what it writes back through the library's own
+// demuxers: every packet's bytes and timing, gapless trimming, tags, chapters and the encryption
+// records, for progressive, fast-start and fragmented files alike. Also the chapters of the
+// Matroska muxer.
+//
+// It uses the clips in tests/data, made as their own tests say:
+//   loudness_tags.m4a        AAC with 1024 frames of priming and a trimmed end, and tags
+//   loudness_tags.opus       Opus in Ogg, whose headers the demuxer hands over as packets
+//   h265_320x184_scroll.mkv  HEVC in Matroska, which has no decode timestamps
+//
+// Exit codes: 0 pass, 1 fail.
+
+#include <openmedia/format_api.hpp>
+#include <openmedia/format_registry.hpp>
+#include <openmedia/io.hpp>
+#include <openmedia/metadata_keys.hpp>
+#include <openmedia/muxer_options.hpp>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace openmedia;
+
+namespace {
+
+int failures = 0;
+
+void fail(const std::string& what) {
+  std::fprintf(stderr, "FAIL: %s\n", what.c_str());
+  ++failures;
+}
+
+void expectEqual(const std::string& what, int64_t got, int64_t expected) {
+  if (got != expected) fail(what + " is " + std::to_string(got) + ", expected " + std::to_string(expected));
+}
+
+auto readFile(const std::string& path) -> std::vector<uint8_t> {
+  std::ifstream file(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
+// An output in memory, seekable or not.
+class MemoryOutput final : public OutputStream {
+  std::vector<uint8_t>& data_;
+  int64_t pos_ = 0;
+  bool seekable_;
+
+public:
+  MemoryOutput(std::vector<uint8_t>& data, bool seekable)
+      : data_(data), seekable_(seekable) {}
+
+  auto write(std::span<const uint8_t> bytes) -> size_t override {
+    if (static_cast<size_t>(pos_) + bytes.size() > data_.size()) data_.resize(static_cast<size_t>(pos_) + bytes.size());
+    std::memcpy(data_.data() + pos_, bytes.data(), bytes.size());
+    pos_ += static_cast<int64_t>(bytes.size());
+    return bytes.size();
+  }
+  auto tell() const -> int64_t override { return pos_; }
+  auto isValid() const -> bool override { return true; }
+  auto canSeek() const -> bool override { return seekable_; }
+  auto seek(int64_t pos, Whence whence) -> bool override {
+    if (!seekable_) return false;
+    const int64_t base = whence == Whence::BEG ? 0 : whence == Whence::CUR ? pos_ : static_cast<int64_t>(data_.size());
+    if (base + pos < 0) return false;
+    pos_ = base + pos;
+    return true;
+  }
+  auto flush() -> bool override { return true; }
+};
+
+struct Media {
+  std::vector<uint8_t> bytes; // what a memory input reads from
+  std::unique_ptr<Demuxer> demuxer;
+  std::vector<Packet> packets;
+};
+
+auto demux(const FormatRegistry& formats, OMContainerId container, std::vector<uint8_t> bytes, const std::string& name)
+    -> std::optional<Media> {
+  Media media {.bytes = std::move(bytes)};
+  media.demuxer = formats.createDecoder(container);
+  if (!media.demuxer || media.demuxer->open(InputStream::createMemoryStream(media.bytes)) != OM_SUCCESS) {
+    fail(name + ": does not open");
+    return std::nullopt;
+  }
+  for (;;) {
+    auto result = media.demuxer->readPacket();
+    if (!result) break;
+    Packet packet = std::move(result).unwrap();
+    // Copied out: a packet may point into a buffer the demuxer reuses.
+    Packet copy = packet;
+    copy.allocate(packet.bytes.size());
+    std::memcpy(copy.bytes.data(), packet.bytes.data(), packet.bytes.size());
+    media.packets.push_back(std::move(copy));
+  }
+  return media;
+}
+
+struct MuxSetup {
+  Dictionary options;
+  Dictionary metadata;
+  std::vector<Chapter> chapters;
+  bool seekable = true;
+  // Called on every packet before it goes in.
+  void (*touch)(Packet&, size_t) = nullptr;
+};
+
+auto mux(const FormatRegistry& formats, OMContainerId container, const Media& source, const MuxSetup& setup,
+         const std::string& name) -> std::vector<uint8_t> {
+  std::vector<uint8_t> out;
+  auto muxer = formats.createEncoder(container);
+  if (!muxer) {
+    fail(name + ": no muxer");
+    return {};
+  }
+  if (muxer->setOptions(setup.options) != OM_SUCCESS) fail(name + ": options refused");
+  if (muxer->open(std::make_unique<MemoryOutput>(out, setup.seekable)) != OM_SUCCESS) {
+    fail(name + ": does not open for writing");
+    return {};
+  }
+  std::vector<int32_t> map;
+  for (const Track& track : source.demuxer->tracks()) map.push_back(muxer->addTrack(track));
+  if (muxer->setMetadata(setup.metadata) != OM_SUCCESS) fail(name + ": metadata refused");
+  if (!setup.chapters.empty() && muxer->setChapters(setup.chapters) != OM_SUCCESS) fail(name + ": chapters refused");
+  for (size_t i = 0; i < source.packets.size(); ++i) {
+    Packet packet = source.packets[i];
+    if (packet.stream_index < 0 || static_cast<size_t>(packet.stream_index) >= map.size()) continue;
+    packet.stream_index = map[static_cast<size_t>(packet.stream_index)];
+    if (setup.touch) setup.touch(packet, i);
+    if (muxer->writePacket(packet) != OM_SUCCESS) {
+      fail(name + ": packet " + std::to_string(i) + " refused");
+      return {};
+    }
+  }
+  if (muxer->finalize() != OM_SUCCESS) fail(name + ": finalize failed");
+  return out;
+}
+
+auto toMicros(int64_t ts, Rational tb) -> int64_t {
+  if (tb.num <= 0 || tb.den <= 0) return ts;
+  return static_cast<int64_t>(static_cast<__int128>(ts) * tb.num * 1'000'000 / tb.den);
+}
+
+auto boxAt(const std::vector<uint8_t>& file, std::string_view type) -> int64_t {
+  size_t pos = 0;
+  while (pos + 8 <= file.size()) {
+    uint64_t size = (uint64_t {file[pos]} << 24) | (uint64_t {file[pos + 1]} << 16) | (uint64_t {file[pos + 2]} << 8) | file[pos + 3];
+    if (size == 1 && pos + 16 <= file.size()) {
+      size = 0;
+      for (int i = 0; i < 8; ++i) size = size << 8 | file[pos + 8 + i];
+    }
+    if (std::memcmp(file.data() + pos + 4, type.data(), 4) == 0) return static_cast<int64_t>(pos);
+    if (size < 8) return -1;
+    pos += size;
+  }
+  return -1;
+}
+
+// Every packet of `got` as `expected` had it: bytes and presentation time, the latter less
+// `shift_us` -- priming a source states as ENCODER_DELAY, which ISO BMFF stamps before zero.
+void expectSamePackets(const Media& expected, const Media& got, const std::string& name, size_t skip_expected = 0,
+                       int64_t shift_us = 0) {
+  const auto& want = expected.packets;
+  const auto& have = got.packets;
+  expectEqual(name + ": packet count", static_cast<int64_t>(have.size()), static_cast<int64_t>(want.size() - skip_expected));
+  const Rational want_tb = expected.demuxer->tracks().front().time_base;
+  const Rational have_tb = got.demuxer->tracks().front().time_base;
+  for (size_t i = 0; i < have.size() && i + skip_expected < want.size(); ++i) {
+    const Packet& a = want[i + skip_expected];
+    const Packet& b = have[i];
+    if (a.bytes.size() != b.bytes.size() || !std::equal(a.bytes.begin(), a.bytes.end(), b.bytes.begin())) {
+      fail(name + ": packet " + std::to_string(i) + " bytes differ");
+      return;
+    }
+    const int64_t pa = toMicros(a.pts, want_tb) - shift_us, pb = toMicros(b.pts, have_tb);
+    if (std::abs(pa - pb) > 1) {
+      fail(name + ": packet " + std::to_string(i) + " pts " + std::to_string(pb) + " us, expected " + std::to_string(pa));
+      return;
+    }
+  }
+}
+
+void expectChapters(const std::vector<Chapter>& got, const std::vector<Chapter>& want, const std::string& name) {
+  expectEqual(name + ": chapter count", static_cast<int64_t>(got.size()), static_cast<int64_t>(want.size()));
+  for (size_t i = 0; i < got.size() && i < want.size(); ++i) {
+    if (got[i].title != want[i].title) fail(name + ": chapter " + std::to_string(i) + " is \"" + got[i].title + "\"");
+    if (std::abs(got[i].start_us - want[i].start_us) > 1000) {
+      fail(name + ": chapter " + std::to_string(i) + " starts at " + std::to_string(got[i].start_us));
+    }
+  }
+}
+
+auto trackInt(const Media& media, const Key& key) -> int64_t {
+  return media.demuxer->tracks().front().metadata.getInt32(key, -1);
+}
+
+const std::vector<Chapter> CHAPTERS = {{0, -1, "Intro"}, {120'000, -1, "Second part"}};
+
+void aacGapless(const FormatRegistry& formats, const std::string& dir) {
+  const auto source = demux(formats, OM_CONTAINER_MP4, readFile(dir + "/loudness_tags.m4a"), "m4a source");
+  if (!source) return;
+  // The priming comes stamped before zero, the padding as ENCODER_PADDING.
+  const int64_t padding = trackInt(*source, ENCODER_PADDING);
+  expectEqual("m4a source: first pts", source->packets.front().pts, -1024);
+
+  struct Variant {
+    const char* name;
+    bool fragmented;
+    const char* segment_index;
+    bool faststart;
+    bool seekable;
+  };
+  for (const Variant v : {Variant {"progressive", false, nullptr, false, true},
+                          Variant {"faststart", false, nullptr, true, true},
+                          Variant {"unseekable", false, nullptr, false, false},
+                          Variant {"fragmented", true, nullptr, false, true},
+                          Variant {"fragmented+sidx", true, "global", false, true}}) {
+    const std::string name = std::string("aac ") + v.name;
+    MuxSetup setup;
+    setup.seekable = v.seekable;
+    setup.metadata = source->demuxer->metadata();
+    setup.chapters = CHAPTERS;
+    if (v.fragmented) setup.options.setBool(muxer_option::FRAGMENTED, true);
+    if (v.segment_index) setup.options.setString(muxer_option::MP4_SEGMENT_INDEX, std::string_view(v.segment_index));
+    if (v.faststart) setup.options.setBool(muxer_option::MP4_FASTSTART, true);
+    auto bytes = mux(formats, OM_CONTAINER_MP4, *source, setup, name);
+    if (bytes.empty()) continue;
+    if (!v.fragmented && !(boxAt(bytes, "mdat") > boxAt(bytes, "moov")) && (v.faststart || !v.seekable)) {
+      fail(name + ": moov does not come first");
+    }
+    const auto out = demux(formats, OM_CONTAINER_MP4, std::move(bytes), name);
+    if (!out) continue;
+    expectSamePackets(*source, *out, name);
+    if (!v.fragmented) expectEqual(name + ": encoder padding", trackInt(*out, ENCODER_PADDING), padding);
+    const std::string gain = out->demuxer->metadata().getString(REPLAYGAIN_TRACK_GAIN);
+    if (gain != source->demuxer->metadata().getString(REPLAYGAIN_TRACK_GAIN)) fail(name + ": replaygain is \"" + gain + "\"");
+    expectChapters(out->demuxer->chapters(), CHAPTERS, name);
+  }
+}
+
+void hevcWithoutDecodeTimes(const FormatRegistry& formats, const std::string& dir) {
+  const auto source = demux(formats, OM_CONTAINER_MKV, readFile(dir + "/h265_320x184_scroll.mkv"), "hevc source");
+  if (!source) return;
+  for (const bool fragmented : {false, true}) {
+    const std::string name = fragmented ? "hevc fragmented" : "hevc";
+    MuxSetup setup;
+    if (fragmented) setup.options.setBool(muxer_option::FRAGMENTED, true);
+    auto bytes = mux(formats, OM_CONTAINER_MP4, *source, setup, name);
+    const auto out = demux(formats, OM_CONTAINER_MP4, std::move(bytes), name);
+    if (!out) continue;
+    expectEqual(name + ": packet count", static_cast<int64_t>(out->packets.size()), static_cast<int64_t>(source->packets.size()));
+
+    // The same presentation times, decode times rising and never after presentation.
+    const Rational in_tb = source->demuxer->tracks().front().time_base;
+    const Rational out_tb = out->demuxer->tracks().front().time_base;
+    std::vector<int64_t> want, have;
+    for (const Packet& p : source->packets) want.push_back(toMicros(p.pts, in_tb));
+    int64_t last_dts = INT64_MIN;
+    size_t keys_in = 0, keys_out = 0;
+    for (const Packet& p : source->packets) keys_in += p.is_keyframe;
+    for (const Packet& p : out->packets) {
+      have.push_back(toMicros(p.pts, out_tb));
+      if (p.dts < last_dts) fail(name + ": decode times go back");
+      if (p.dts > p.pts) fail(name + ": a frame decodes after it is shown");
+      last_dts = p.dts;
+      keys_out += p.is_keyframe;
+    }
+    std::ranges::sort(want);
+    std::ranges::sort(have);
+    for (size_t i = 0; i < want.size() && i < have.size(); ++i) {
+      if (std::abs(want[i] - have[i]) > 1) {
+        fail(name + ": presentation times differ at " + std::to_string(i));
+        break;
+      }
+    }
+    expectEqual(name + ": key frames", static_cast<int64_t>(keys_out), static_cast<int64_t>(keys_in));
+  }
+}
+
+void opusFromOgg(const FormatRegistry& formats, const std::string& dir) {
+  const auto source = demux(formats, OM_CONTAINER_OGG, readFile(dir + "/loudness_tags.opus"), "opus source");
+  if (!source) return;
+  auto bytes = mux(formats, OM_CONTAINER_MP4, *source, {}, "opus");
+  const auto out = demux(formats, OM_CONTAINER_MP4, std::move(bytes), "opus");
+  if (!out) return;
+  // OpusHead and OpusTags stay out of the samples, and the pre-skip goes before zero.
+  const int64_t pre_skip = trackInt(*source, ENCODER_DELAY);
+  expectEqual("opus source: pre-skip", pre_skip, 312);
+  expectSamePackets(*source, *out, "opus", 2, pre_skip * 1'000'000 / 48'000);
+}
+
+// Encryption records the muxer only carries: made-up IVs on clear AAC, read back as written.
+void commonEncryption(const FormatRegistry& formats, const std::string& dir) {
+  const auto source = demux(formats, OM_CONTAINER_MP4, readFile(dir + "/loudness_tags.m4a"), "cenc source");
+  if (!source) return;
+  for (const bool fragmented : {false, true}) {
+    const std::string name = fragmented ? "cenc fragmented" : "cenc";
+    MuxSetup setup;
+    if (fragmented) setup.options.setBool(muxer_option::FRAGMENTED, true);
+    setup.touch = [](Packet& packet, size_t i) {
+      auto enc = std::make_shared<SampleEncryption>();
+      enc->scheme = OM_ENCRYPTION_CENC;
+      for (int k = 0; k < 16; ++k) enc->key_id[k] = static_cast<uint8_t>(0xA0 + k);
+      enc->iv_size = 8;
+      for (int k = 0; k < 8; ++k) enc->iv[k] = static_cast<uint8_t>(i * 7 + k);
+      // Every other sample in two parts, the first left clear.
+      if (i % 2 && packet.bytes.size() > 4) enc->subsamples = {{3, static_cast<uint32_t>(packet.bytes.size() - 3)}};
+      packet.encryption = std::move(enc);
+    };
+    auto bytes = mux(formats, OM_CONTAINER_MP4, *source, setup, name);
+    const auto out = demux(formats, OM_CONTAINER_MP4, std::move(bytes), name);
+    if (!out) continue;
+    expectEqual(name + ": packet count", static_cast<int64_t>(out->packets.size()), static_cast<int64_t>(source->packets.size()));
+    for (size_t i = 0; i < out->packets.size(); ++i) {
+      const auto& enc = out->packets[i].encryption;
+      if (!enc || enc->scheme != OM_ENCRYPTION_CENC || enc->iv_size != 8 || enc->key_id[15] != 0xAF) {
+        fail(name + ": packet " + std::to_string(i) + " lost its encryption record");
+        break;
+      }
+      if (enc->iv[0] != static_cast<uint8_t>(i * 7) || enc->iv[7] != static_cast<uint8_t>(i * 7 + 7)) {
+        fail(name + ": packet " + std::to_string(i) + " has another IV");
+        break;
+      }
+      const size_t parts = i % 2 && out->packets[i].bytes.size() > 4 ? 1 : 0;
+      if (enc->subsamples.size() != parts || (parts && enc->subsamples[0].clear_bytes != 3)) {
+        fail(name + ": packet " + std::to_string(i) + " has another subsample map");
+        break;
+      }
+    }
+  }
+}
+
+void matroskaChapters(const FormatRegistry& formats, const std::string& dir) {
+  const auto source = demux(formats, OM_CONTAINER_OGG, readFile(dir + "/loudness_tags.opus"), "mkv source");
+  if (!source) return;
+  MuxSetup setup;
+  setup.chapters = CHAPTERS;
+  auto bytes = mux(formats, OM_CONTAINER_MKV, *source, setup, "mkv chapters");
+  const auto out = demux(formats, OM_CONTAINER_MKV, std::move(bytes), "mkv chapters");
+  if (out) expectChapters(out->demuxer->chapters(), CHAPTERS, "mkv chapters");
+}
+
+} // namespace
+
+auto main(int argc, char** argv) -> int {
+  if (argc < 2) {
+    std::fprintf(stderr, "usage: %s <tests/data>\n", argv[0]);
+    return 1;
+  }
+  const std::string dir = argv[1];
+  FormatRegistry formats;
+  registerBuiltInFormats(&formats);
+
+  aacGapless(formats, dir);
+  hevcWithoutDecodeTimes(formats, dir);
+  opusFromOgg(formats, dir);
+  commonEncryption(formats, dir);
+  matroskaChapters(formats, dir);
+
+  if (failures) {
+    std::fprintf(stderr, "%d failure(s)\n", failures);
+    return 1;
+  }
+  std::printf("PASS\n");
+  return 0;
+}
