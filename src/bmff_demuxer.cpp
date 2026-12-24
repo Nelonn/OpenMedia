@@ -596,7 +596,14 @@ struct CencKey {
   uint8_t key_id[16] = {};
   uint8_t constant_iv[16] = {};
 
-  auto operator==(const CencKey&) const -> bool = default;
+  // Written out rather than defaulted: a defaulted one makes the type trivially comparable, and
+  // MSVC's std::find then takes it for a machine word to compare and fails to build.
+  auto operator==(const CencKey& o) const -> bool {
+    return is_protected == o.is_protected && iv_size == o.iv_size && constant_iv_size == o.constant_iv_size &&
+           crypt_byte_block == o.crypt_byte_block && skip_byte_block == o.skip_byte_block &&
+           std::memcmp(key_id, o.key_id, sizeof(key_id)) == 0 &&
+           std::memcmp(constant_iv, o.constant_iv, sizeof(constant_iv)) == 0;
+  }
 };
 
 // Indices rather than carried data: a sample table runs to hundreds of thousands, and only

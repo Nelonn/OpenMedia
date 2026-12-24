@@ -419,7 +419,12 @@ struct CencKey {
   uint8_t skip = 0;
   uint8_t kid[16] = {};
   uint8_t constant_iv[16] = {};
-  auto operator==(const CencKey&) const -> bool = default;
+  // Written out rather than defaulted: a defaulted one makes the type trivially comparable, and
+  // MSVC's std::find then takes the 36 bytes for a machine word to compare and fails to build.
+  auto operator==(const CencKey& o) const -> bool {
+    return is_protected == o.is_protected && iv_size == o.iv_size && crypt == o.crypt && skip == o.skip &&
+           std::memcmp(kid, o.kid, sizeof(kid)) == 0 && std::memcmp(constant_iv, o.constant_iv, sizeof(constant_iv)) == 0;
+  }
 };
 
 struct CryptoRecord {
@@ -3339,8 +3344,7 @@ void BMFFMuxer::writeSampleEncryption(BoxWriter& w, const MuxTrack& t, std::span
   const bool clear_samples = std::ranges::any_of(records, [](const SampleRecord& r) { return r.crypto < 0; });
   size_t clear_group = 0;
   if (clear_samples) {
-    // find_if: MSVC's std::find takes CencKey for a word to compare and fails to compile.
-    const auto it = std::ranges::find_if(groups, [](const CencKey& k) { return k == CencKey {}; });
+    const auto it = std::ranges::find(groups, CencKey {});
     if (it == groups.end()) {
       groups.push_back(CencKey {});
       clear_group = groups.size();
