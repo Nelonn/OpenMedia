@@ -29,6 +29,7 @@
 #include <span>
 #include <util/color_codes.hpp>
 #include <util/date_time.hpp>
+#include <util/timescale.hpp>
 #include <util/demuxer_base.hpp>
 #include <util/io_util.hpp>
 #include <util/language.hpp>
@@ -2247,11 +2248,10 @@ private:
     return info && info->timecode_scale() > 0 ? info->timecode_scale() : kDefaultTimecodeScale;
   }
 
+  // Floored, so that order is kept before zero too.
   static auto toNs(int64_t ts, Rational tb) -> int64_t {
-    const __int128 scaled = static_cast<__int128>(ts) * tb.num * 1'000'000'000LL;
-    __int128 q = scaled / tb.den;
-    if (scaled % tb.den != 0 && scaled < 0) --q; // floor, so that order is kept before zero too
-    return static_cast<int64_t>(q);
+    if (tb.num <= 0) return 0;
+    return mulDivFloor(ts, int64_t {tb.num} * 1'000'000'000LL, tb.den);
   }
 
   void enqueue(Pending p) {

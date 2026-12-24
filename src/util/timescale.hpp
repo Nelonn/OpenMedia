@@ -14,6 +14,21 @@ inline auto rescaleTime(int64_t value, int64_t from, int64_t to) -> int64_t {
   return whole * to + (remainder * to) / from;
 }
 
+/** floor(value * mul / div), exact for mul >= 0 and 0 < div < 2^31 without a 128-bit type, which
+ * MSVC has none of and clang targeting it cannot divide without compiler-rt. With
+ * value = q * div + r and mul = a * div + b, r and b both below div:
+ * value * mul / div = q * mul + r * a + r * b / div, where r * b < 2^62. */
+inline auto mulDivFloor(int64_t value, int64_t mul, int64_t div) -> int64_t {
+  if (div <= 0 || mul < 0) return 0;
+  int64_t q = value / div;
+  int64_t r = value % div;
+  if (r < 0) {
+    r += div;
+    --q;
+  }
+  return q * mul + r * (mul / div) + r * (mul % div) / div;
+}
+
 inline auto nsToScale(int64_t ns, uint32_t timescale) -> int64_t {
   return rescaleTime(ns, 1'000'000'000, timescale);
 }

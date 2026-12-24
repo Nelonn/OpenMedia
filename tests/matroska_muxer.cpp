@@ -145,10 +145,16 @@ auto toMkv(const FormatRegistry& formats, const std::vector<Track>& tracks, cons
   return out;
 }
 
+// floor(v * mul / div) for mul >= 0, div > 0 in 64 bits: no __int128, which MSVC lacks.
+auto mulDivFloor(int64_t v, int64_t mul, int64_t div) -> int64_t {
+  int64_t q = v / div, r = v % div;
+  if (r < 0) r += div, --q;
+  return q * mul + r * (mul / div) + r * (mul % div) / div;
+}
+
 auto toMicros(int64_t ts, Rational tb) -> int64_t {
   if (tb.num <= 0 || tb.den <= 0) return ts;
-  const __int128 scaled = static_cast<__int128>(ts) * tb.num * 1'000'000;
-  return static_cast<int64_t>((scaled - (scaled < 0 ? tb.den - 1 : 0)) / tb.den);
+  return mulDivFloor(ts, int64_t {tb.num} * 1'000'000, tb.den);
 }
 
 auto ofTrack(const Media& media, int32_t index) -> std::vector<const Packet*> {
