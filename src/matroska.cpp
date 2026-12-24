@@ -545,9 +545,20 @@ public:
   }
 
 private:
-  // The parser cannot continue past a cluster reached by position unless it knows where the
-  // segment ends; one of unknown size has to be walked in order.
-  auto canReachClusterByPosition() const -> bool { return segment_->m_size >= 0; }
+  // Where the segment ends, relative to the start of its payload, or -1 when nothing says. A
+  // segment of unknown size (written live) whose input has a known length runs to the end of it,
+  // as nothing but the segment follows its header.
+  auto segmentEnd() const -> long long {
+    if (segment_->m_size >= 0) return segment_->m_size;
+    long long total = -1;
+    long long avail = 0;
+    if (mkv_reader_->Length(&total, &avail) < 0 || total < segment_->m_start) return -1;
+    return total - segment_->m_start;
+  }
+
+  // A cluster reached by position needs an end to look for the next one before; a segment
+  // still growing, with no end at all, has to be walked in order.
+  auto canReachClusterByPosition() const -> bool { return segmentEnd() >= 0; }
 
   // The parser only picks up cues before the first cluster, where playback muxers never put
   // them. Unread, seeking walks clusters from the start: tens of seconds on a long film.
@@ -573,6 +584,10 @@ private:
   // what follows. Null means exhausted.
   auto advanceCluster(const mkvparser::Cluster* cluster)
       -> Result<const mkvparser::Cluster*, OMError> {
+    // Segment::GetNext() looks for what follows a preloaded cluster only up to the segment's
+    // size, which one of unknown size does not have.
+    if (cluster->GetIndex() < 0 && segment_->m_size < 0) return clusterAfter(cluster);
+
     const mkvparser::Cluster* next = segment_->GetNext(cluster);
 
     while (next && next->EOS()) {
@@ -588,6 +603,64 @@ private:
     }
 
     return Ok(next);
+  }
+
+  // The cluster after `cluster` up to segmentEnd(), found element by element. Null means none.
+  auto clusterAfter(const mkvparser::Cluster* cluster) -> Result<const mkvparser::Cluster*, OMError> {
+    const long long end = segmentEnd();
+    if (end < 0) return Err(OM_FORMAT_PARSE_FAILED);
+    const long long stop = segment_->m_start + end;
+
+    // Parsed to its end, a cluster knows its size even when its header did not say.
+    const auto endOf = [](const mkvparser::Cluster* c) -> long long {
+      long long pos = 0;
+      long len = 0;
+      for (;;) {
+        const long rc = c->Parse(pos, len);
+        if (rc < 0) return -1;
+        if (rc > 0) break;
+      }
+      const long long size = c->GetElementSize();
+      return size > 0 ? c->m_element_start + size : -1;
+    };
+
+    long long pos = endOf(cluster);
+    if (pos < 0) return Err(OM_FORMAT_PARSE_FAILED);
+
+    while (pos < stop) {
+      long len = 0;
+      const long long id_pos = pos;
+      if (mkvparser::GetUIntLength(mkv_reader_.get(), pos, len) != 0 || pos + len > stop) break;
+      const long long id = mkvparser::ReadID(mkv_reader_.get(), pos, len);
+      if (id < 0) break;
+      pos += len;
+
+      if (mkvparser::GetUIntLength(mkv_reader_.get(), pos, len) != 0 || pos + len > stop) break;
+      const long long size = mkvparser::ReadUInt(mkv_reader_.get(), pos, len);
+      if (size < 0) break;
+      pos += len;
+      const bool unknown_size = size == (1LL << (7 * len)) - 1;
+
+      if (id == libwebm::kMkvCluster) {
+        const mkvparser::Cluster* next = segment_->FindOrPreloadCluster(id_pos - segment_->m_start);
+        if (next == nullptr) return Err(OM_FORMAT_PARSE_FAILED);
+        long long parsed_pos = 0;
+        long parsed_len = 0;
+        const long entries =
+            mkvparser::Cluster::HasBlockEntries(segment_.get(), id_pos - segment_->m_start, parsed_pos, parsed_len);
+        if (entries < 0) return Err(OM_FORMAT_PARSE_FAILED);
+        if (entries > 0) return Ok(next);
+        pos = endOf(next); // an empty cluster: look past it
+        if (pos < 0) return Err(OM_FORMAT_PARSE_FAILED);
+        continue;
+      }
+
+      // Cues, tags and the like after the media; one of unknown size leaves nothing to follow.
+      if (unknown_size) break;
+      pos += size;
+    }
+
+    return Ok(nullptr);
   }
 
   // False when the cues cannot answer the seek and the caller should scan.
@@ -666,6 +739,9 @@ private:
   // its header and a block entry have been read.
   auto probeCluster(long long from, long long end) -> ClusterProbe {
     static constexpr uint8_t CLUSTER_ID[4] = {0x1F, 0x43, 0xB6, 0x75};
+    // Each probe reads from a guessed position up to the next cluster; starting small keeps that
+    // near a cluster's length instead of a whole window, which a slow input pays for in full.
+    static constexpr size_t FIRST_WINDOW = 4 * 1024;
     static constexpr size_t WINDOW = 256 * 1024;
 
     long long total = 0;
@@ -676,9 +752,11 @@ private:
     const long long stop = std::min(segment_start + end, total);
 
     std::vector<uint8_t> window(WINDOW + sizeof(CLUSTER_ID) - 1);
+    size_t window_size = FIRST_WINDOW;
 
     for (long long at = segment_start + from; at + static_cast<long long>(sizeof(CLUSTER_ID)) <= stop;) {
-      const auto size = static_cast<size_t>(std::min<long long>(static_cast<long long>(window.size()), stop - at));
+      const auto size = static_cast<size_t>(std::min<long long>(static_cast<long long>(window_size), stop - at));
+      window_size = std::min(window_size * 2, window.size());
       if (mkv_reader_->Read(at, static_cast<long>(size), window.data()) < 0) break;
 
       for (size_t i = 0; i + sizeof(CLUSTER_ID) <= size; ++i) {
@@ -713,10 +791,6 @@ private:
     const mkvparser::Cluster* first = segment_->GetFirst();
     if (first == nullptr || first->EOS()) return OM_FORMAT_PARSE_FAILED;
 
-    long long total = 0;
-    long long avail = 0;
-    if (mkv_reader_->Length(&total, &avail) < 0 || total < 0) return OM_IO_SEEK_FAILED;
-
     const long long first_ns = first->GetTime();
     if (first_ns < 0) return OM_FORMAT_PARSE_FAILED;
 
@@ -735,7 +809,7 @@ private:
 
     // Below `lo` is at or before the target, at or above `hi` after it.
     long long lo = first->GetPosition() + 1;
-    long long hi = (segment_->m_size >= 0) ? segment_->m_size : total - segment_->m_start;
+    long long hi = segmentEnd();
 
     while (lo < hi) {
       const long long mid = lo + (hi - lo) / 2;

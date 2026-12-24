@@ -26,3 +26,7 @@ add_test(NAME bmff_muxer COMMAND bmff_muxer ${CMAKE_CURRENT_SOURCE_DIR}/data)
 add_executable(matroska_muxer matroska_muxer.cpp)
 target_link_libraries(matroska_muxer PRIVATE OpenMedia::OpenMedia)
 add_test(NAME matroska_muxer COMMAND matroska_muxer ${CMAKE_CURRENT_SOURCE_DIR}/data)
+
+add_executable(matroska_live_seek matroska_live_seek.cpp)
+target_link_libraries(matroska_live_seek PRIVATE OpenMedia::OpenMedia)
+add_test(NAME matroska_live_seek COMMAND matroska_live_seek)
