@@ -16,6 +16,14 @@
 #define OPENMEDIA_ABI
 #endif
 
+// The enumerators take `type` as well where the language can say so. Without it MSVC makes every
+// enum `int`, which turns a four-CC above 0x7FFFFFFF (OM_CODEC_PNG) negative and out of a switch.
+#if defined(__cplusplus) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L)
+#define OM_ENUM(name, type) \
+  typedef type name;        \
+  enum name##_ : type
+#else
 #define OM_ENUM(name, type) \
   typedef type name;        \
   enum name##_
+#endif
