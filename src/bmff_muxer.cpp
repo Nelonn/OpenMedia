@@ -1076,7 +1076,13 @@ auto BMFFMuxer::setupTrack(MuxTrack& t) -> bool {
     case OM_CODEC_JPEG: t.entry_type = qt ? fourcc("jpeg") : fourcc("mp4v"); break;
     case OM_CODEC_PNG: t.entry_type = qt ? fourcc("png ") : fourcc("mp4v"); break;
     case OM_CODEC_H263: t.entry_type = fourcc("s263"); break;
-    case OM_CODEC_VC3: t.entry_type = fourcc("AVdn"); break;
+    case OM_CODEC_VC3:
+      // Avid's tag for the DNxHR resolutions, as FFmpeg writes them; AVdn for DNxHD, and for
+      // a stream of unknown profile, which every reader also takes for either.
+      t.entry_type = f.profile >= OM_PROFILE_DNXHR_LB && f.profile <= OM_PROFILE_DNXHR_444
+                         ? fourcc("AVdh")
+                         : fourcc("AVdn");
+      break;
     case OM_CODEC_PRORES:
       // Not stated: 422, which is what the FFmpeg encoders make of 4:2:2 pictures.
       switch (f.profile) {

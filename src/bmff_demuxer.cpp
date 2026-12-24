@@ -1,5 +1,6 @@
 #include <bmff/muxer.hpp>
 #include <algorithm>
+#include <array>
 #include <numeric>
 #include <annexb.hpp>
 #include <audio/truehd/truehd.hpp>
@@ -2118,6 +2119,8 @@ public:
       }
     }
 
+    for (auto& t : bmff_tracks_) detectVc3Profile(t);
+
     extractMetaItemAttachments(stream_size);
     extractChapters();
     publishTracks(/*require_samples=*/true);
@@ -4109,6 +4112,11 @@ private:
       st.format.profile = *prores;
       return video(OM_CODEC_PRORES, SampleEntryKind::OtherVideo);
     }
+    // AVdn is DNxHD and AVdh DNxHR, though writers mix them up. Neither says which profile:
+    // open() reads it from the first frame.
+    if (fmt == ATOM('A', 'V', 'd', 'n') || fmt == ATOM('A', 'V', 'd', 'h')) {
+      return video(OM_CODEC_VC3, SampleEntryKind::OtherVideo);
+    }
 
     if (fmt == ATOM('w', 'v', 't', 't')) {
       st.format.type = OM_MEDIA_SUBTITLE;
@@ -4405,6 +4413,35 @@ private:
       st.format.audio.bit_depth = depth;
     }
     return true;
+  }
+
+  // SMPTE ST 2019-1 (VC-3): every frame opens with a header prefix and carries its
+  // compression ID at 0x28, which alone tells DNxHD from each DNxHR profile.
+  static auto vc3Profile(uint32_t cid) -> OMProfile {
+    switch (cid) {
+      case 1270: return OM_PROFILE_DNXHR_444;
+      case 1271: return OM_PROFILE_DNXHR_HQX;
+      case 1272: return OM_PROFILE_DNXHR_HQ;
+      case 1273: return OM_PROFILE_DNXHR_SQ;
+      case 1274: return OM_PROFILE_DNXHR_LB;
+      default: return cid >= 1235 && cid <= 1260 ? OM_PROFILE_DNXHD : OM_PROFILE_NONE;
+    }
+  }
+
+  void detectVc3Profile(BMFFTrack& t) {
+    MediaFormat& format = t.track.format;
+    if (format.codec_id != OM_CODEC_VC3 || format.profile != OM_PROFILE_NONE) return;
+    if (t.samples.empty() || t.samples.front().crypto >= 0) return;
+    const Sample& first = t.samples.front();
+    std::array<uint8_t, 0x2C> header{};
+    if (first.offset < 0 || first.size < header.size() ||
+        !random_.read(static_cast<size_t>(first.offset), header)) {
+      return;
+    }
+    if (header[0] != 0x00 || header[1] != 0x00 || header[2] != 0x02 || header[3] != 0x80) return;
+    const uint32_t cid = (uint32_t(header[0x28]) << 24) | (uint32_t(header[0x29]) << 16) |
+                         (uint32_t(header[0x2A]) << 8) | uint32_t(header[0x2B]);
+    format.profile = vc3Profile(cid);
   }
 
   static auto proresProfile(uint32_t fmt) -> std::optional<OMProfile> {

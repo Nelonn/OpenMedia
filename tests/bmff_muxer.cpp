@@ -1,7 +1,8 @@
 // The ISO BMFF muxer, checked by reading what it writes back through the library's own
 // demuxers: every packet's bytes and timing, gapless trimming, tags, chapters and the encryption
 // records, for progressive, fast-start and fragmented files alike; Opus's OpusHead through dOps,
-// 24-bit PCM, and the ProRes profiles' four-CCs. Also the chapters of the Matroska muxer.
+// 24-bit PCM, the ProRes profiles' four-CCs and the DNxHD/DNxHR ones with their profiles. Also
+// the chapters of the Matroska muxer.
 //
 // It uses the clips in tests/data, made as their own tests say:
 //   loudness_tags.m4a        AAC with 1024 frames of priming and a trimmed end, and tags
@@ -442,6 +443,46 @@ void proresProfiles(const FormatRegistry& formats) {
   }
 }
 
+// DNxHD / DNxHR: AVdh for the DNxHR profiles and AVdn otherwise, and the profile read back from
+// the compression ID in the frame header, so a track that came without one gains it.
+void vc3Profiles(const FormatRegistry& formats) {
+  struct Case {
+    OMProfile written;
+    uint32_t cid;
+    OMProfile read;
+    std::string_view fourcc;
+  };
+  for (const Case& c : {Case {OM_PROFILE_DNXHR_LB, 1274, OM_PROFILE_DNXHR_LB, "AVdh"},
+                        Case {OM_PROFILE_DNXHR_HQX, 1271, OM_PROFILE_DNXHR_HQX, "AVdh"},
+                        Case {OM_PROFILE_DNXHR_444, 1270, OM_PROFILE_DNXHR_444, "AVdh"},
+                        Case {OM_PROFILE_NONE, 1272, OM_PROFILE_DNXHR_HQ, "AVdn"},
+                        Case {OM_PROFILE_DNXHD, 1237, OM_PROFILE_DNXHD, "AVdn"}}) {
+    const std::string name = "vc3 cid " + std::to_string(c.cid);
+    std::vector<uint8_t> frame(256, 0x5A);
+    const uint8_t prefix[] = {0x00, 0x00, 0x02, 0x80, 0x03};
+    std::memcpy(frame.data(), prefix, sizeof(prefix));
+    frame[0x28] = static_cast<uint8_t>(c.cid >> 24);
+    frame[0x29] = static_cast<uint8_t>(c.cid >> 16);
+    frame[0x2A] = static_cast<uint8_t>(c.cid >> 8);
+    frame[0x2B] = static_cast<uint8_t>(c.cid);
+    Track track;
+    track.format.type = OM_MEDIA_VIDEO;
+    track.format.codec_id = OM_CODEC_VC3;
+    track.format.profile = c.written;
+    track.format.video.width = 1920;
+    track.format.video.height = 1080;
+    track.format.video.framerate = {24, 1};
+    track.time_base = {1, 24};
+    const auto media = muxPackets(formats, OM_CONTAINER_MOV, {}, track, {frame, frame}, 1, name);
+    if (!media) continue;
+    const MediaFormat& format = media->demuxer->tracks().at(0).format;
+    expectEqual(name + ": codec", format.codec_id, OM_CODEC_VC3);
+    expectEqual(name + ": profile", format.profile, c.read);
+    if (std::ranges::search(media->bytes, c.fourcc).empty()) fail(name + ": no " + std::string(c.fourcc) + " entry");
+    if (media->packets.size() != 2 || !std::ranges::equal(media->packets[0].bytes, frame)) fail(name + ": packets changed");
+  }
+}
+
 auto main(int argc, char** argv) -> int {
   if (argc < 2) {
     std::fprintf(stderr, "usage: %s <tests/data>\n", argv[0]);
@@ -458,6 +499,7 @@ auto main(int argc, char** argv) -> int {
   matroskaChapters(formats, dir);
   pcm24(formats);
   proresProfiles(formats);
+  vc3Profiles(formats);
 
   if (failures) {
     std::fprintf(stderr, "%d failure(s)\n", failures);
