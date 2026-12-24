@@ -12,6 +12,7 @@
 #include <format>
 #include <limits>
 #include <map>
+#include <bmff/codec_config.hpp>
 #include <nal_config.hpp>
 #include <optional>
 #include <openmedia/audio.hpp>
@@ -107,6 +108,21 @@ static auto nextEbmlElement(std::span<const uint8_t> data, size_t& pos) -> std::
   const size_t end = payload + static_cast<size_t>(*size);
   pos = end;
   return EbmlElementView {.id = *id, .size = *size, .payload = payload, .end = end};
+}
+
+// How many samples an audio frame decodes to, from what its codec states or always uses; 0 when
+// that takes more than the frame. Opus counts at 48 kHz whatever the track's rate.
+static auto audioFrameSamples(OMCodecId codec, std::span<const uint8_t> frame) -> uint32_t {
+  switch (codec) {
+    case OM_CODEC_AAC: return 1024;
+    case OM_CODEC_AC3: return 1536;
+    case OM_CODEC_EAC3: return bmff::eac3AccessUnitSamples(frame);
+    case OM_CODEC_MP2:
+    case OM_CODEC_MP3: return bmff::mpegAudioFrameSamples(frame);
+    case OM_CODEC_OPUS: return bmff::opusPacketSamples(frame);
+    case OM_CODEC_FLAC: return bmff::flacFrameSamples(frame);
+    default: return 0;
+  }
 }
 
 static auto readEbmlUInt(std::span<const uint8_t> data) -> std::optional<uint64_t> {
@@ -815,6 +831,20 @@ private:
     resume_at_entry_ = true;
   }
 
+  // The duration of a frame `discard_ns` of whose sound is dropped, where its codec says how
+  // long it is.
+  void discardedDuration(Packet& pkt, long long discard_ns) const {
+    if (pkt.stream_index < 0 || static_cast<size_t>(pkt.stream_index) >= tracks_.size()) return;
+    const Track& track = tracks_[static_cast<size_t>(pkt.stream_index)];
+    const OMCodecId codec = track.format.codec_id;
+    const uint32_t rate = codec == OM_CODEC_OPUS ? 48000 : track.format.audio.sample_rate;
+    const uint32_t samples = audioFrameSamples(codec, pkt.bytes);
+    if (track.format.type != OM_MEDIA_AUDIO || rate == 0 || samples == 0 || track.time_base.num <= 0) return;
+    const long double left_s = static_cast<long double>(samples) / rate - static_cast<long double>(discard_ns) / 1e9L;
+    if (left_s <= 0) return;
+    pkt.duration = static_cast<int64_t>(left_s * track.time_base.den / track.time_base.num + 0.5L);
+  }
+
   auto readFrameFromCurrentBlock() -> Result<Packet, OMError> {
     const mkvparser::Block::Frame& frame =
         current_block_->GetFrame(current_frame_index_++);
@@ -853,6 +883,11 @@ private:
                        : 0;
 
     pkt.stream_index = current_stream_index_;
+    // Sound decoded past the end and to be dropped: with no BlockDuration to say what is left,
+    // it is the frame's length less the padding.
+    if (const long long discard_ns = current_block_->GetDiscardPadding(); discard_ns > 0 && pkt.duration == 0) {
+      discardedDuration(pkt, discard_ns);
+    }
     pkt.is_keyframe = current_is_keyframe_;
     pkt.pos = static_cast<int64_t>(frame.pos);
 
@@ -1848,6 +1883,7 @@ class MatroskaMuxer final : public BaseMuxer {
     int64_t pts_ns = 0;
     int64_t duration_ns = 0;
     bool keyframe = false;
+    int64_t discard_ns = 0;  // DiscardPadding: decoded sound past the end of the track
     std::vector<uint8_t> data;
   };
 
@@ -1871,6 +1907,11 @@ class MatroskaMuxer final : public BaseMuxer {
     std::deque<Pending> reorder;
     int64_t last_derived_ns = std::numeric_limits<int64_t>::min();
     int64_t read_order = 0;    // of ASS events
+    // Audio: the rate its frames decode at, the padding ENCODER_PADDING states, and its latest
+    // packet, kept back until the next one shows it is not the last.
+    uint32_t rate = 0;
+    int64_t padding_ns = 0;
+    std::optional<Pending> last;
   };
 
   // Frames that show in another order than they decode get a decode time from the smallest
@@ -1975,6 +2016,12 @@ public:
     // What the reorder windows and the interleaving queue still hold.
     for (size_t i = 0; i < states_.size(); ++i) {
       while (!states_[i].reorder.empty()) releaseReordered(static_cast<int32_t>(i));
+      if (states_[i].last) {
+        Pending last = std::move(*states_[i].last);
+        states_[i].last.reset();
+        trimLast(states_[i], last);
+        enqueue(std::move(last));
+      }
     }
     if (const OMError err = drain(true); err != OM_SUCCESS) return err;
 
@@ -2051,6 +2098,9 @@ public:
       const uint32_t rate = track.format.codec_id == OM_CODEC_OPUS ? 48000 : track.format.audio.sample_rate;
       const int32_t delay = track.metadata.getInt32(ENCODER_DELAY, 0);
       if (delay > 0 && rate > 0) state.encoder_delay_ns = static_cast<int64_t>(delay) * 1'000'000'000LL / rate;
+      const int32_t padding = track.metadata.getInt32(ENCODER_PADDING, 0);
+      if (padding > 0 && rate > 0) state.padding_ns = static_cast<int64_t>(padding) * 1'000'000'000LL / rate;
+      state.rate = rate;
     }
     states_.push_back(std::move(state));
 
@@ -2123,6 +2173,12 @@ public:
       p.order_ns = p.pts_ns;
     }
     st.seen = true;
+    if (st.type == OM_MEDIA_AUDIO) {
+      // Only the last packet carries the padding, and which one that is shows at the end.
+      std::optional<Pending> previous = std::exchange(st.last, std::move(p));
+      if (previous) enqueue(std::move(*previous));
+      return drain(false);
+    }
     enqueue(std::move(p));
     return drain(false);
   }
@@ -2161,6 +2217,24 @@ private:
     ++states_[static_cast<size_t>(p.track)].queued;
     const int64_t order = p.order_ns;
     queue_.emplace(std::pair {order, arrivals_++}, std::move(p));
+  }
+
+  // The last packet of an audio track: what it decodes to past the end of the sound, as the
+  // stated padding or as a duration short of the frame's, becomes its DiscardPadding, and its
+  // duration what is left.
+  static void trimLast(const TrackState& st, Pending& p) {
+    if (st.rate == 0) return;
+    constexpr int64_t NS = 1'000'000'000LL;
+    const uint32_t samples = audioFrameSamples(st.codec, p.data);
+    const int64_t full_ns = samples ? static_cast<int64_t>(samples) * NS / st.rate : p.duration_ns;
+    if (full_ns <= 0) return;
+    const int64_t shortfall = p.duration_ns > 0 ? full_ns - p.duration_ns : 0;
+    int64_t discard = std::clamp<int64_t>(std::max(shortfall, st.padding_ns), 0, full_ns);
+    // In whole samples: a duration in milliseconds says the end only to within one.
+    discard = (discard * st.rate + NS / 2) / NS * NS / st.rate;
+    if (discard <= 0) return;
+    p.discard_ns = discard;
+    p.duration_ns = full_ns - discard;
   }
 
   // The oldest frame of a track without decode times goes on with the earliest presentation time
@@ -2253,6 +2327,18 @@ private:
     if (st.type == OM_MEDIA_SUBTITLE) {
       added = segment_->AddMetadata(p.data.data(), p.data.size(), st.number, fed,
                                     static_cast<uint64_t>(std::max<int64_t>(p.duration_ns, 0)));
+    } else if (p.discard_ns > 0) {
+      // A BlockGroup: DiscardPadding, and the duration of what is left to hear.
+      mkvmuxer::Frame frame;
+      added = frame.Init(p.data.data(), p.data.size());
+      if (added) {
+        frame.set_track_number(st.number);
+        frame.set_timestamp(fed);
+        frame.set_is_key(p.keyframe);
+        frame.set_discard_padding(p.discard_ns);
+        if (p.duration_ns > 0) frame.set_duration(static_cast<uint64_t>(p.duration_ns));
+        added = segment_->AddGenericFrame(&frame);
+      }
     } else {
       added = segment_->AddFrame(p.data.data(), p.data.size(), st.number, fed, p.keyframe);
     }

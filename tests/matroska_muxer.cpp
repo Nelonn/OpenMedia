@@ -1,6 +1,6 @@
 // The Matroska muxer, checked by reading what it writes back through the library's own Matroska
 // demuxer: frames that show in another order than they decode, priming stamped before zero or
-// stated as ENCODER_DELAY, text subtitles, and tags alongside chapters.
+// stated as ENCODER_DELAY, padding as DiscardPadding, text subtitles, and tags alongside chapters.
 //
 // It uses the clips in tests/data:
 //   h264_bframes_aac_tx3g.mp4  two seconds of H.264 with B-frames, AAC with its priming and a
@@ -224,6 +224,18 @@ void mp4Remux(const FormatRegistry& formats, const std::string& dir) {
   const int64_t rate = audio_track.format.audio.sample_rate;
   expectEqual(name + ": encoder delay", out->tracks[static_cast<size_t>(oa)].metadata.getInt32(ENCODER_DELAY, -1),
               (priming_us * rate + 500'000) / 1'000'000);
+  // The padding past the end of the sound goes on the last block as DiscardPadding, and what is
+  // left to hear is its duration.
+  const int64_t padding = audio_track.metadata.getInt32(ENCODER_PADDING, 0);
+  if (padding <= 0 || padding >= 1024) fail(name + ": source states no padding within its last frame");
+  const auto audio_out = ofTrack(*out, oa);
+  if (!audio_out.empty()) {
+    const int64_t last_us = toMicros(audio_out.back()->duration, out->tracks[static_cast<size_t>(oa)].time_base);
+    const int64_t want_us = (1024 - padding) * 1'000'000 / rate;
+    if (std::abs(last_us - want_us) > TOLERANCE_US) {
+      fail(name + ": last audio frame lasts " + std::to_string(last_us) + " us, expected " + std::to_string(want_us));
+    }
+  }
 
   // The cues as text, the empty samples between them left out.
   expectEqual(name + ": subtitle codec", out->tracks[static_cast<size_t>(os)].format.codec_id, OM_CODEC_SUBRIP);
