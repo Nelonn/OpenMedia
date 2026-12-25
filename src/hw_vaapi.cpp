@@ -1,7 +1,9 @@
 #include "hw_vaapi_priv.hpp"
 #include <algorithm>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
+#include <vector>
 #include <new>
 #include <va/va_drmcommon.h>
 
@@ -157,4 +159,131 @@ int HWVAAPIContext_queryDmaBufModifiers(OMVAAPIContext* context,
   constexpr uint64_t kLinear = 0;
   if (native != kLinear && count < capacity) modifiers[count++] = kLinear;
   return count;
+}
+
+namespace {
+
+auto vaProfileName(VAProfile p) -> const char* {
+  switch (p) {
+    case VAProfileMPEG2Simple: return "MPEG-2 Simple";
+    case VAProfileMPEG2Main: return "MPEG-2 Main";
+    case VAProfileH264ConstrainedBaseline: return "H.264 Constrained Baseline";
+    case VAProfileH264Main: return "H.264 Main";
+    case VAProfileH264High: return "H.264 High";
+    case VAProfileH264High10: return "H.264 High 10";
+    case VAProfileVC1Advanced: return "VC-1 Advanced";
+    case VAProfileJPEGBaseline: return "JPEG Baseline";
+    case VAProfileHEVCMain: return "HEVC Main";
+    case VAProfileHEVCMain10: return "HEVC Main 10";
+    case VAProfileHEVCMain12: return "HEVC Main 12";
+    case VAProfileHEVCMain422_10: return "HEVC Main 4:2:2 10";
+    case VAProfileHEVCMain444: return "HEVC Main 4:4:4";
+    case VAProfileHEVCMain444_10: return "HEVC Main 4:4:4 10";
+    case VAProfileVP9Profile0: return "VP9 Profile 0";
+    case VAProfileVP9Profile1: return "VP9 Profile 1";
+    case VAProfileVP9Profile2: return "VP9 Profile 2";
+    case VAProfileVP9Profile3: return "VP9 Profile 3";
+    case VAProfileAV1Profile0: return "AV1 Main";
+    case VAProfileAV1Profile1: return "AV1 High";
+    default: return nullptr;
+  }
+}
+
+void setError(OMVAAPIExportedSurface* out, const char* what, const char* detail) {
+  std::snprintf(out->error, sizeof out->error, "%s%s%s", what, detail ? ": " : "", detail ? detail : "");
+}
+
+} // namespace
+
+int HWVAAPIContext_exportSurface(OMVAAPIContext* context, uint32_t surface, OMVAAPIExportedSurface* out) {
+  if (!out) return 0;
+  *out = OMVAAPIExportedSurface {};
+  for (int& fd : out->fds) fd = -1;
+  if (!context || !context->display) {
+    setError(out, "no VA-API display", nullptr);
+    return 0;
+  }
+  auto& libva = openmedia::LibVA::getInstance();
+  if ((!libva.isLoaded() && !libva.load()) || !libva.vaSyncSurface || !libva.vaExportSurfaceHandle) {
+    setError(out, "libva has no vaExportSurfaceHandle", nullptr);
+    return 0;
+  }
+  const auto why = [&](VAStatus st) { return libva.vaErrorStr ? libva.vaErrorStr(st) : "VA error"; };
+  if (const VAStatus st = libva.vaSyncSurface(context->display, surface); st != VA_STATUS_SUCCESS) {
+    setError(out, "vaSyncSurface", why(st));
+    return 0;
+  }
+  VADRMPRIMESurfaceDescriptor d = {};
+  if (const VAStatus st = libva.vaExportSurfaceHandle(context->display, surface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                                                       VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, &d);
+      st != VA_STATUS_SUCCESS) {
+    setError(out, "vaExportSurfaceHandle", why(st));
+    return 0;
+  }
+  const uint32_t objects = std::min<uint32_t>(d.num_objects, 4);
+  for (uint32_t i = 0; i < d.num_objects; ++i) {
+    if (i < 4) out->fds[i] = d.objects[i].fd;
+    else close(d.objects[i].fd);
+  }
+  out->fd_count = static_cast<int>(objects);
+  if (objects == 0 || d.num_layers == 0) {
+    setError(out, "the surface exported no planes", nullptr);
+    return 0;
+  }
+  out->modifier = d.objects[0].drm_format_modifier;
+  const uint32_t layers = std::min<uint32_t>(d.num_layers, 4);
+  for (uint32_t i = 0; i < layers; ++i) {
+    const auto& l = d.layers[i];
+    if (l.num_planes != 1 || l.object_index[0] >= objects) {
+      setError(out, "an unexpected surface layout", nullptr);
+      return 0;
+    }
+    if (d.objects[l.object_index[0]].drm_format_modifier != out->modifier) {
+      setError(out, "the planes have different layouts", nullptr);
+      return 0;
+    }
+    out->layers[i] = OMVAAPIExportedLayer {l.drm_format, d.objects[l.object_index[0]].fd, l.offset[0], l.pitch[0]};
+  }
+  out->layer_count = static_cast<int>(layers);
+  return 1;
+}
+
+const char* HWVAAPIContext_getVendor(OMVAAPIContext* context) {
+  if (!context || !context->display) return "";
+  auto& libva = openmedia::LibVA::getInstance();
+  if ((!libva.isLoaded() && !libva.load()) || !libva.vaQueryVendorString) return "";
+  const char* v = libva.vaQueryVendorString(context->display);
+  return v ? v : "";
+}
+
+int HWVAAPIContext_queryDecodeProfiles(OMVAAPIContext* context, const char** names, int capacity) {
+  if (!context || !context->display || !names || capacity <= 0) return 0;
+  auto& libva = openmedia::LibVA::getInstance();
+  if ((!libva.isLoaded() && !libva.load()) || !libva.vaMaxNumConfigProfiles || !libva.vaQueryConfigProfiles ||
+      !libva.vaMaxNumConfigEntrypoints || !libva.vaQueryConfigEntrypoints) {
+    return 0;
+  }
+  std::vector<VAProfile> profiles(static_cast<size_t>(std::max(1, libva.vaMaxNumConfigProfiles(context->display))));
+  int count = 0;
+  if (libva.vaQueryConfigProfiles(context->display, profiles.data(), &count) != VA_STATUS_SUCCESS) return 0;
+  std::vector<VAEntrypoint> entrypoints(static_cast<size_t>(std::max(1, libva.vaMaxNumConfigEntrypoints(context->display))));
+  int written = 0;
+  for (int i = 0; i < count && written < capacity; ++i) {
+    const char* name = vaProfileName(profiles[static_cast<size_t>(i)]);
+    if (!name) continue;
+    int n = 0;
+    if (libva.vaQueryConfigEntrypoints(context->display, profiles[static_cast<size_t>(i)], entrypoints.data(), &n) != VA_STATUS_SUCCESS) continue;
+    for (int k = 0; k < n; ++k) {
+      if (entrypoints[static_cast<size_t>(k)] == VAEntrypointVLD) {
+        names[written++] = name;
+        break;
+      }
+    }
+  }
+  return written;
+}
+
+int HWVAAPI_isAvailable(void) {
+  auto& libva = openmedia::LibVA::getInstance();
+  return libva.isLoaded() || libva.load() ? 1 : 0;
 }

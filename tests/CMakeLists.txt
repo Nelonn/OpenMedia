@@ -30,3 +30,23 @@ add_test(NAME matroska_muxer COMMAND matroska_muxer ${CMAKE_CURRENT_SOURCE_DIR}/
 add_executable(matroska_live_seek matroska_live_seek.cpp)
 target_link_libraries(matroska_live_seek PRIVATE OpenMedia::OpenMedia)
 add_test(NAME matroska_live_seek COMMAND matroska_live_seek)
+
+add_executable(vaapi_export_surface vaapi_export_surface.cpp)
+target_link_libraries(vaapi_export_surface PRIVATE OpenMedia::OpenMedia)
+add_test(NAME vaapi_export_surface
+         COMMAND vaapi_export_surface ${CMAKE_CURRENT_SOURCE_DIR}/data/h265_320x184_scroll.mkv)
+# Needs a VA-API device with H.265 decoding and DMA-BUF export.
+set_tests_properties(vaapi_export_surface PROPERTIES SKIP_RETURN_CODE 77)
+
+# codec_names: the codec ids, read from the public header (every OM_CODEC_X = OM_MAGIC...).
+file(STRINGS ${PROJECT_SOURCE_DIR}/include/openmedia/codec_defs.h _om_codec_lines REGEX "^[ \t]*OM_CODEC_[A-Z0-9_]+ = OM_MAGIC")
+set(_om_codec_ids "")
+foreach (_line IN LISTS _om_codec_lines)
+    string(REGEX MATCH "OM_CODEC_[A-Z0-9_]+" _id "${_line}")
+    string(APPEND _om_codec_ids "C(${_id})\n")
+endforeach ()
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/codec_ids.inc "${_om_codec_ids}")
+add_executable(codec_names codec_names.cpp)
+target_include_directories(codec_names PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(codec_names PRIVATE OpenMedia::OpenMedia)
+add_test(NAME codec_names COMMAND codec_names)

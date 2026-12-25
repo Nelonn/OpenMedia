@@ -52,6 +52,45 @@ int HWVAAPIContext_queryDmaBufModifiers(OMVAAPIContext* context,
                                         uint64_t* modifiers,
                                         int capacity);
 
+// A decoded surface exported as DMA-BUFs (DRM PRIME 2), one layer per plane:
+// NV12 -> R8 + GR88, P010 -> R16 + GR1616. The surface is synced first, so the
+// GPU may read the buffers at once. The caller owns `fds` and closes them all
+// (also when the call fails after exporting).
+typedef struct OMVAAPIExportedLayer {
+  uint32_t drm_format; // DRM_FORMAT_* fourcc of the layer
+  int fd;              // one of `fds`
+  uint32_t offset;
+  uint32_t pitch;
+} OMVAAPIExportedLayer;
+
+typedef struct OMVAAPIExportedSurface {
+  int fds[4];
+  int fd_count;
+  uint64_t modifier; // the DRM format modifier, the same for every layer
+  OMVAAPIExportedLayer layers[4];
+  int layer_count;
+  char error[128]; // why it failed ("" on success)
+} OMVAAPIExportedSurface;
+
+// Exports `surface` of this context's display (read only, separate layers).
+// Returns 1 on success, 0 with `out->error` set otherwise.
+OPENMEDIA_ABI
+int HWVAAPIContext_exportSurface(OMVAAPIContext* context, uint32_t surface, OMVAAPIExportedSurface* out);
+
+// The driver's vendor string ("" when it gives none). Valid while the context lives.
+OPENMEDIA_ABI
+const char* HWVAAPIContext_getVendor(OMVAAPIContext* context);
+
+// The codec profiles this display decodes (a VLD entry point), as names such as
+// "H.264 High" or "HEVC Main 10". Writes up to `capacity` pointers to static
+// strings into `names` and returns how many there are.
+OPENMEDIA_ABI
+int HWVAAPIContext_queryDecodeProfiles(OMVAAPIContext* context, const char** names, int capacity);
+
+// Whether libva and libva-drm can be loaded on this machine.
+OPENMEDIA_ABI
+int HWVAAPI_isAvailable(void);
+
 #if defined(__cplusplus)
 }
 

@@ -21,6 +21,8 @@ auto getCodecMeta(OMCodecId codec_id) -> CodecMeta {
     case OM_CODEC_AV1: return {"AV1", "AV1 (AOMedia Video 1)", OM_MEDIA_VIDEO};
     case OM_CODEC_MPEG4: return {"MPEG-4", "MPEG-4 Video", OM_MEDIA_VIDEO};
     case OM_CODEC_PRORES: return {"Apple ProRes", "Apple ProRes", OM_MEDIA_VIDEO};
+    case OM_CODEC_VC3: return {"DNxHD / DNxHR", "Avid DNxHD / DNxHR (SMPTE VC-3)", OM_MEDIA_VIDEO};
+    case OM_CODEC_AV2: return {"AV2", "AV2 (AOMedia Video 2)", OM_MEDIA_VIDEO};
     case OM_CODEC_THEORA:
       return {"Theora", "Theora", OM_MEDIA_VIDEO};
 
@@ -47,6 +49,8 @@ auto getCodecMeta(OMCodecId codec_id) -> CodecMeta {
     case OM_CODEC_AC3: return {"AC-3", "Dolby Digital", OM_MEDIA_AUDIO};
     case OM_CODEC_EAC3:
       return {"E-AC-3", "Dolby Digital Plus", OM_MEDIA_AUDIO};
+    case OM_CODEC_AC4:
+      return {"AC-4", "Dolby AC-4", OM_MEDIA_AUDIO};
     case OM_CODEC_TRUEHD:
       return {"TrueHD", "Dolby TrueHD", OM_MEDIA_AUDIO};
     case OM_CODEC_LC3:
@@ -83,6 +87,14 @@ auto getCodecMeta(OMCodecId codec_id) -> CodecMeta {
     case OM_CODEC_TGA: return {"TGA", "Truevision TGA", OM_MEDIA_IMAGE};
     case OM_CODEC_EXR: return {"EXR", "OpenEXR", OM_MEDIA_IMAGE};
     case OM_CODEC_DNG: return {"DNG", "Digital Negative", OM_MEDIA_IMAGE};
+    case OM_CODEC_RGBE: return {"RGBE", "Radiance RGBE (HDR)", OM_MEDIA_IMAGE};
+    case OM_CODEC_BC1: return {"BC1", "BC1 / DXT1 Block Compression", OM_MEDIA_IMAGE};
+    case OM_CODEC_BC2: return {"BC2", "BC2 / DXT3 Block Compression", OM_MEDIA_IMAGE};
+    case OM_CODEC_BC3: return {"BC3", "BC3 / DXT5 Block Compression", OM_MEDIA_IMAGE};
+    case OM_CODEC_BC4: return {"BC4", "BC4 / ATI1 Block Compression", OM_MEDIA_IMAGE};
+    case OM_CODEC_BC5: return {"BC5", "BC5 / ATI2 Block Compression", OM_MEDIA_IMAGE};
+    case OM_CODEC_BC6H: return {"BC6H", "BC6H HDR Block Compression", OM_MEDIA_IMAGE};
+    case OM_CODEC_BC7: return {"BC7", "BC7 Block Compression", OM_MEDIA_IMAGE};
 
     case OM_CODEC_SUBRIP: return {"SubRip", "SubRip Subtitle", OM_MEDIA_SUBTITLE};
     case OM_CODEC_ASS: return {"ASS", "Advanced SubStation Alpha Subtitle", OM_MEDIA_SUBTITLE};
