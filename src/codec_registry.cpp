@@ -259,6 +259,17 @@ void registerBuiltInCodecs(CodecRegistry* registry) noexcept {
 #if defined(OPENMEDIA_HDR)
   registry->registerCodec(&CODEC_RGBE);
 #endif
+#if defined(OPENMEDIA_EXR)
+  registry->registerCodec(&CODEC_EXR);
+#endif
+#if defined(OPENMEDIA_DPX)
+  registry->registerCodec(&CODEC_DPX);
+  registry->registerCodec(&CODEC_CINEON);
+#endif
+#if defined(OPENMEDIA_PNM)
+  registry->registerCodec(&CODEC_PNM);
+  registry->registerCodec(&CODEC_PFM);
+#endif
 
 #if defined(OPENMEDIA_DDS)
   registry->registerCodec(&CODEC_BC1);

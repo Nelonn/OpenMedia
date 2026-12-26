@@ -171,6 +171,7 @@ const FormatDescriptor FORMAT_JPEG = {
     .long_name = "JPEG (Joint Photographic Experts Group)",
     .demuxer_factory = [] { return std::make_unique<JPEGDemuxer>(); },
     .muxer_factory = {},
+    .extensions = "jpg,jpeg,jpe,jfif",
 };
 
 } // namespace openmedia

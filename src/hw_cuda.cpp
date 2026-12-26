@@ -27,10 +27,8 @@ struct OMCudaContext {
 };
 
 OMCudaContext* HWCudaContext_create(OMCudaInit init) {
-  if (!NVLoader::getInstance().load()) {
-    openmedia::log(OM_CATEGORY_HARDWARE, OM_LEVEL_ERROR, "CUDA: Failed to load NVIDIA libraries");
-    return nullptr;
-  }
+  // No CUDA driver (no NVIDIA GPU) is the common case, not an error: null, quietly.
+  if (!NVLoader::getInstance().load()) return nullptr;
   auto* cu = NVLoader::getInstance().cuda();
 
   CUresult res = cu->cuInit(0);

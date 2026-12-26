@@ -38,6 +38,14 @@ add_test(NAME vaapi_export_surface
 # Needs a VA-API device with H.265 decoding and DMA-BUF export.
 set_tests_properties(vaapi_export_surface PROPERTIES SKIP_RETURN_CODE 77)
 
+if (OPENMEDIA_NVIDIA)
+    add_executable(nvidia_quiet_failure nvidia_quiet_failure.cpp)
+    target_link_libraries(nvidia_quiet_failure PRIVATE OpenMedia::OpenMedia)
+    add_test(NAME nvidia_quiet_failure COMMAND nvidia_quiet_failure)
+    # Skipped where an NVIDIA device is (it is about machines without one).
+    set_tests_properties(nvidia_quiet_failure PROPERTIES SKIP_RETURN_CODE 77)
+endif ()
+
 # codec_names: the codec ids, read from the public header (every OM_CODEC_X = OM_MAGIC...).
 file(STRINGS ${PROJECT_SOURCE_DIR}/include/openmedia/codec_defs.h _om_codec_lines REGEX "^[ \t]*OM_CODEC_[A-Z0-9_]+ = OM_MAGIC")
 set(_om_codec_ids "")
@@ -50,3 +58,22 @@ add_executable(codec_names codec_names.cpp)
 target_include_directories(codec_names PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(codec_names PRIVATE OpenMedia::OpenMedia)
 add_test(NAME codec_names COMMAND codec_names)
+
+add_executable(exr_codec exr_codec.cpp)
+target_link_libraries(exr_codec PRIVATE OpenMedia::OpenMedia)
+add_test(NAME exr_codec COMMAND exr_codec)
+
+add_executable(dpx_cineon dpx_cineon.cpp)
+target_link_libraries(dpx_cineon PRIVATE OpenMedia::OpenMedia)
+add_test(NAME dpx_cineon COMMAND dpx_cineon)
+
+# netpbm_tga_bmp: PGM/PPM, PFM, TGA and BMP written by the encoders and read back (no data files).
+add_executable(netpbm_tga_bmp netpbm_tga_bmp.cpp)
+target_link_libraries(netpbm_tga_bmp PRIVATE OpenMedia::OpenMedia)
+add_test(NAME netpbm_tga_bmp COMMAND netpbm_tga_bmp)
+
+# tiff_codec: TIFF written and read back (8/16-bit, half, float), hand-made deep TIFFs, PNG pHYs,
+# Radiance HDR as half floats, formats by extension (no data files).
+add_executable(tiff_codec tiff_codec.cpp)
+target_link_libraries(tiff_codec PRIVATE OpenMedia::OpenMedia)
+add_test(NAME tiff_codec COMMAND tiff_codec)

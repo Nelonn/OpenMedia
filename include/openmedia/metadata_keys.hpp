@@ -150,6 +150,47 @@ constexpr Key ENCRYPTION_INIT_DATA = "encryption.init_data";
 // otherwise have to pick them out by system id itself
 constexpr Key ENCRYPTION_WIDEVINE_PSSH = "encryption.widevine_pssh";
 
+// Still images: on the track of an image, what its file says about itself; image encoders read the
+// same keys from EncoderOptions::extra (codec_extra.hpp).
+// int32 - Bits per sample stored in the file (16 for half floats)
+constexpr Key IMAGE_BIT_DEPTH = "image.bit_depth";
+// int32 - Samples per pixel stored in the file (1 grey, 2 grey and alpha, 3, 4)
+constexpr Key IMAGE_CHANNELS = "image.channels";
+// bool - The samples are IEEE floats (EXR, PFM, float TIFF, 32-bit DPX)
+constexpr Key IMAGE_FLOAT = "image.float";
+// string - How the samples are compressed: "none", "rle", "lzw", "packbits", "deflate", "zip",
+// "zips"
+constexpr Key IMAGE_COMPRESSION = "image.compression";
+// bool - The file stores colour premultiplied by alpha and says so (TIFF associated alpha). A fact
+// about the file: decoders still hand out straight alpha (TIFF divides it out; EXR, whose
+// convention is premultiplied, is handed out as stored and not marked)
+constexpr Key IMAGE_PREMULTIPLIED_ALPHA = "image.premultiplied_alpha";
+// bool - Multi-byte samples are big-endian in the file
+constexpr Key IMAGE_BIG_ENDIAN = "image.big_endian";
+// float - Pixels per inch (PNG pHYs, TIFF resolution, BMP)
+constexpr Key IMAGE_DPI = "image.dpi";
+// string - The software that wrote the file (TIFF Software, DPX creator, EXR "software",
+// Cineon input device) is ENCODER; its description (TIFF ImageDescription, EXR "comments")
+// DESCRIPTION; a DPX or Cineon time code TIMECODE ("HH:MM:SS:FF").
+// int32 - DPX transfer characteristic (header byte 801): 0 user defined, 1 printing density,
+// 2 linear, 3 logarithmic, 4 unspecified video, 5 SMPTE 274M, 6 ITU-R 709-4, 7 ITU-R 601-5 B/G,
+// 8 ITU-R 601-5 M, 9 NTSC, 10 PAL, 11 Z linear, 12 Z homogeneous
+constexpr Key DPX_TRANSFER = "dpx.transfer";
+// int32 - DPX colorimetric specification (byte 802), the same codes; absent when writing: the
+// transfer's
+constexpr Key DPX_COLORIMETRIC = "dpx.colorimetric";
+// int32 - DPX packing of the samples: 0 packed, 1 filled method A, 2 filled method B
+constexpr Key DPX_PACKING = "dpx.packing";
+// string - DPX project name; "dpx.copyright" its copyright statement
+constexpr Key DPX_PROJECT = "dpx.project";
+// float - Frames per second the DPX TV header states (0: undefined)
+constexpr Key DPX_FRAME_RATE = "dpx.frame_rate";
+// string - OpenEXR chromaticities: red, green, blue and white x y, eight numbers separated by
+// spaces (the primaries the RGB samples are in; absent: Rec. 709)
+constexpr Key EXR_CHROMATICITIES = "exr.chromaticities";
+// EXR string attributes other than "comments" and "software" are on the track as "exr.<name>",
+// and an encoder writes every "exr.<name>" string it is given as the attribute <name>.
+
 constexpr Key FILENAME = "filename";
 constexpr Key MIMETYPE = "mimetype";
 constexpr Key FONT_NAME = "font_name";

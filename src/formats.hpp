@@ -33,5 +33,10 @@ extern const FormatDescriptor FORMAT_ICNS;
 extern const FormatDescriptor FORMAT_DDS;
 extern const FormatDescriptor FORMAT_HDR;
 extern const FormatDescriptor FORMAT_DNG;
+extern const FormatDescriptor FORMAT_EXR;
+extern const FormatDescriptor FORMAT_DPX;
+extern const FormatDescriptor FORMAT_CINEON;
+extern const FormatDescriptor FORMAT_PNM;
+extern const FormatDescriptor FORMAT_PFM;
 
 } // namespace openmedia

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <image/png_common.hpp>
 #include <openmedia/codec_extra.hpp>
+#include <openmedia/metadata_keys.hpp>
 #include <openmedia/video.hpp>
 #include <vector>
 
@@ -82,6 +83,7 @@ class PNGEncoder final : public Encoder {
   bool interlace_ = false;
   bool strip_alpha_ = false;
   bool color_chunks_ = true;
+  float dpi_ = 0.0f;
   bool initialized_ = false;
 
   // png_create_write_struct and friends are per-image: a PNG packet is a whole
@@ -147,7 +149,10 @@ public:
 
     interlace_ = extra.getBool(PNG_ENC_INTERLACE, false);
     strip_alpha_ = extra.getBool(PNG_ENC_STRIP_ALPHA, false);
+    // The generic image setting: 1 or 3 channels drop the alpha as well (grey stays as laid out).
+    if (const int32_t channels = extra.getInt32(IMAGE_ENC_CHANNELS, 0); channels == 1 || channels == 3) strip_alpha_ = true;
     color_chunks_ = extra.getBool(PNG_ENC_COLOR_CHUNKS, true);
+    dpi_ = extra.getFloat(IMAGE_DPI, 0.0f);
 
     initialized_ = true;
     return OM_SUCCESS;
@@ -222,6 +227,11 @@ public:
 
     if (color_chunks_) {
       writeColorChunks(ctx, pic, color_type);
+    }
+    if (dpi_ > 0.0f) {
+      // pHYs counts pixels per metre.
+      const auto ppm = static_cast<png_uint_32>(dpi_ / 0.0254f + 0.5f);
+      png_set_pHYs(ctx.png, ctx.info, ppm, ppm, PNG_RESOLUTION_METER);
     }
 
     png_write_info(ctx.png, ctx.info);

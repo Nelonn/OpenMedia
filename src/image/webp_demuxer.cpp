@@ -152,6 +152,7 @@ const FormatDescriptor FORMAT_WEBP = {
     .long_name = "WebP",
     .demuxer_factory = [] { return std::make_unique<WEBPDemuxer>(); },
     .muxer_factory = [] { return createWEBPMuxer(); },
+    .extensions = "webp",
 };
 
 } // namespace openmedia

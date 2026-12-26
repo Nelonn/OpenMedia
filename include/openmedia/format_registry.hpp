@@ -30,6 +30,10 @@ struct OPENMEDIA_ABI FormatRegistry {
   auto hasDemuxer(OMContainerId format_id) const noexcept -> bool;
 
   auto hasMuxer(OMContainerId format_id) const noexcept -> bool;
+
+  // The format a file of this name is written as, by its extension ("out.exr", ".dpx", "tif"):
+  // what to mux a still into. Null when no registered format claims the extension.
+  auto getFormatByExtension(std::string_view path_or_extension) const noexcept -> const FormatDescriptor*;
 };
 
 OPENMEDIA_ABI

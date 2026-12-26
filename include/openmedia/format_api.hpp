@@ -104,6 +104,10 @@ struct OPENMEDIA_ABI FormatDescriptor {
   std::string_view long_name;
   std::function<std::unique_ptr<Demuxer>()> demuxer_factory = {};
   std::function<std::unique_ptr<Muxer>()> muxer_factory = {};
+  // The file name extensions the format is written with, lower case without the dot, separated
+  // by commas, the usual one first ("tif,tiff"). Empty for formats that are not files of their
+  // own or have no settled extension.
+  std::string_view extensions = {};
 
   auto isDemuxing() const noexcept -> bool {
     return demuxer_factory != nullptr;
@@ -112,6 +116,10 @@ struct OPENMEDIA_ABI FormatDescriptor {
   auto isMuxing() const noexcept -> bool {
     return muxer_factory != nullptr;
   }
+
+  // Whether `path_or_extension` ("shot.0001.EXR", ".exr" or "exr") ends in one of `extensions`,
+  // any case.
+  auto hasExtension(std::string_view path_or_extension) const noexcept -> bool;
 };
 
 } // namespace openmedia

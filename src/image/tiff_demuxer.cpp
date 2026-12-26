@@ -7,6 +7,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <openmedia/log.hpp>
+#include <openmedia/metadata_keys.hpp>
+#include <util/still_image_muxer.hpp>
 
 namespace openmedia {
 
@@ -128,6 +130,7 @@ public:
       return OM_FORMAT_PARSE_FAILED;
     }
 
+    const bool big_endian = header[0] == 'M';
     input_->seek(0, Whence::BEG);
     TIFF* tiff = tiff_open();
 
@@ -137,17 +140,59 @@ public:
 
     TIFFGetField(tiff, TIFFTAG_IMAGEWIDTH, &width_);
     TIFFGetField(tiff, TIFFTAG_IMAGELENGTH, &height_);
-    TIFFGetField(tiff, TIFFTAG_BITSPERSAMPLE, &bits_per_sample_);
-    TIFFGetField(tiff, TIFFTAG_SAMPLESPERPIXEL, &samples_per_pixel_);
+    TIFFGetFieldDefaulted(tiff, TIFFTAG_BITSPERSAMPLE, &bits_per_sample_);
+    TIFFGetFieldDefaulted(tiff, TIFFTAG_SAMPLESPERPIXEL, &samples_per_pixel_);
     TIFFGetField(tiff, TIFFTAG_PHOTOMETRIC, &photometric_);
-    TIFFGetField(tiff, TIFFTAG_PLANARCONFIG, &planar_config_);
+    TIFFGetFieldDefaulted(tiff, TIFFTAG_PLANARCONFIG, &planar_config_);
     uint16_t* extra_types = nullptr; // libtiff writes this pointer, so it must not be null
     TIFFGetField(tiff, TIFFTAG_EXTRASAMPLES, &extra_samples_, &extra_types);
+    const bool associated = extra_samples_ >= 1 && extra_types != nullptr && extra_types[0] == EXTRASAMPLE_ASSOCALPHA;
+    uint16_t sample_format = SAMPLEFORMAT_UINT;
+    TIFFGetFieldDefaulted(tiff, TIFFTAG_SAMPLEFORMAT, &sample_format);
+    uint16_t compression = COMPRESSION_NONE;
+    TIFFGetFieldDefaulted(tiff, TIFFTAG_COMPRESSION, &compression);
+    const char* description = nullptr;
+    TIFFGetField(tiff, TIFFTAG_IMAGEDESCRIPTION, &description);
+    const char* software = nullptr;
+    TIFFGetField(tiff, TIFFTAG_SOFTWARE, &software);
+    float x_resolution = 0.0f;
+    uint16_t resolution_unit = RESUNIT_INCH;
+    const bool has_resolution = TIFFGetField(tiff, TIFFTAG_XRESOLUTION, &x_resolution) != 0;
+    TIFFGetFieldDefaulted(tiff, TIFFTAG_RESOLUTIONUNIT, &resolution_unit);
+    // The strings belong to the handle: copied before it closes.
+    Dictionary metadata;
+    if (description != nullptr && *description != '\0') metadata.setString(DESCRIPTION, std::string_view(description));
+    if (software != nullptr && *software != '\0') metadata.setString(ENCODER, std::string_view(software));
 
     TIFFClose(tiff);
 
     if (width_ == 0 || height_ == 0) {
       return OM_FORMAT_PARSE_FAILED;
+    }
+
+    const bool floats = sample_format == SAMPLEFORMAT_IEEEFP;
+    metadata.setInt32(IMAGE_BIT_DEPTH, bits_per_sample_);
+    metadata.setInt32(IMAGE_CHANNELS, samples_per_pixel_);
+    metadata.setBool(IMAGE_FLOAT, floats);
+    metadata.setBool(IMAGE_BIG_ENDIAN, big_endian);
+    if (associated) metadata.setBool(IMAGE_PREMULTIPLIED_ALPHA, true);
+    const char* scheme = nullptr;
+    switch (compression) {
+      case COMPRESSION_NONE: scheme = "none"; break;
+      case COMPRESSION_LZW: scheme = "lzw"; break;
+      case COMPRESSION_PACKBITS: scheme = "packbits"; break;
+      case COMPRESSION_ADOBE_DEFLATE:
+      case COMPRESSION_DEFLATE: scheme = "deflate"; break;
+      case COMPRESSION_JPEG:
+      case COMPRESSION_OJPEG: scheme = "jpeg"; break;
+      case COMPRESSION_CCITTRLE:
+      case COMPRESSION_CCITTFAX3:
+      case COMPRESSION_CCITTFAX4: scheme = "ccitt"; break;
+      default: break;
+    }
+    if (scheme != nullptr) metadata.setString(IMAGE_COMPRESSION, std::string_view(scheme));
+    if (has_resolution && x_resolution > 0.0f && resolution_unit != RESUNIT_NONE) {
+      metadata.setFloat(IMAGE_DPI, resolution_unit == RESUNIT_CENTIMETER ? x_resolution * 2.54f : x_resolution);
     }
 
     Track track;
@@ -156,9 +201,19 @@ public:
     track.format.codec_id = OM_CODEC_TIFF;
     track.time_base = {1, 1};
     track.duration = 1;
+    track.metadata = std::move(metadata);
 
     track.format.video.width = width_;
     track.format.video.height = height_;
+    // The depth the decoder hands out by default (codec_extra.hpp, IMAGE_DEC_PIXEL_FORMAT).
+    if (photometric_ == PHOTOMETRIC_PALETTE || (!floats && bits_per_sample_ <= 8)) {
+      track.format.video.format = OM_FORMAT_R8G8B8A8;
+    } else if (floats) {
+      track.format.video.format = bits_per_sample_ == 16 ? OM_FORMAT_RGBA_F16 : OM_FORMAT_RGBA_F32;
+    } else {
+      track.format.video.format = bits_per_sample_ <= 16 ? OM_FORMAT_RGBA64 : OM_FORMAT_RGBA_F32;
+    }
+    if (floats) track.format.video.transfer_char = OM_TRANSFER_LINEAR;
 
     tracks_.push_back(track);
 
@@ -197,7 +252,8 @@ const FormatDescriptor FORMAT_TIFF = {
     .name = "tiff",
     .long_name = "TIFF (Tagged Image File Format)",
     .demuxer_factory = [] { return std::make_unique<TIFFDemuxer>(); },
-    .muxer_factory = {},
+    .muxer_factory = [] { return std::make_unique<StillImageMuxer>(OM_CODEC_TIFF); },
+    .extensions = "tif,tiff",
 };
 
 } // namespace openmedia

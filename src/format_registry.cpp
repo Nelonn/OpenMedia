@@ -50,6 +50,53 @@ auto FormatRegistry::createEncoder(OMContainerId format_id) const noexcept -> st
   return {};
 }
 
+namespace {
+
+// The extension of a path, or the argument itself when it has no dot (".exr" and "exr" alike).
+auto extensionOf(std::string_view path) -> std::string_view {
+  const size_t slash = path.find_last_of("/\\");
+  const std::string_view name = slash == std::string_view::npos ? path : path.substr(slash + 1);
+  const size_t dot = name.find_last_of('.');
+  return dot == std::string_view::npos ? name : name.substr(dot + 1);
+}
+
+auto equalsLower(std::string_view a, std::string_view lower) -> bool {
+  if (a.size() != lower.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    char c = a[i];
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    if (c != lower[i]) return false;
+  }
+  return true;
+}
+
+} // namespace
+
+auto FormatDescriptor::hasExtension(std::string_view path_or_extension) const noexcept -> bool {
+  const std::string_view ext = extensionOf(path_or_extension);
+  if (ext.empty()) return false;
+  std::string_view list = extensions;
+  while (!list.empty()) {
+    const size_t comma = list.find(',');
+    if (equalsLower(ext, list.substr(0, comma))) return true;
+    if (comma == std::string_view::npos) break;
+    list.remove_prefix(comma + 1);
+  }
+  return false;
+}
+
+auto FormatRegistry::getFormatByExtension(std::string_view path_or_extension) const noexcept -> const FormatDescriptor* {
+  // Several descriptors can claim an extension (MP4 and MOV share none, but a build may register
+  // a replacement); the one that can mux wins, then any.
+  const FormatDescriptor* found = nullptr;
+  for (const auto& [id, descriptor] : format_table) {
+    if (!descriptor->hasExtension(path_or_extension)) continue;
+    if (descriptor->isMuxing()) return descriptor;
+    if (found == nullptr) found = descriptor;
+  }
+  return found;
+}
+
 auto FormatRegistry::hasFormat(OMContainerId format_id) const noexcept -> bool {
   return format_table.contains(format_id);
 }
@@ -130,6 +177,17 @@ void registerBuiltInFormats(FormatRegistry* registry) noexcept {
   registry->registerFormat(&FORMAT_ICNS);
 #if defined(OPENMEDIA_DDS)
   registry->registerFormat(&FORMAT_DDS);
+#endif
+#if defined(OPENMEDIA_EXR)
+  registry->registerFormat(&FORMAT_EXR);
+#endif
+#if defined(OPENMEDIA_DPX)
+  registry->registerFormat(&FORMAT_DPX);
+  registry->registerFormat(&FORMAT_CINEON);
+#endif
+#if defined(OPENMEDIA_PNM)
+  registry->registerFormat(&FORMAT_PNM);
+  registry->registerFormat(&FORMAT_PFM);
 #endif
 #if defined(OPENMEDIA_HDR)
   registry->registerFormat(&FORMAT_HDR);

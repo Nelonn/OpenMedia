@@ -4,6 +4,7 @@
 #include <openmedia/codec_defs.h>
 #include <openmedia/format_defs.h>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace openmedia {
@@ -38,6 +39,10 @@ public:
   FormatDetector();
 
   auto detect(std::span<const uint8_t> data) const -> DetectedFormat;
+  // The same, then, when the content says nothing, the file's name: formats without a signature
+  // of their own (TGA) are taken by their extension ("x.tga", ".tga" or "tga", any case) when the
+  // first bytes are plausible for them. A signature always wins over the name.
+  auto detect(std::span<const uint8_t> data, std::string_view path) const -> DetectedFormat;
 
   void addDetector(FormatDetectFn detector);
   void addStandardContainers();

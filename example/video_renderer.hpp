@@ -48,6 +48,7 @@ inline auto bitDepth(OMPixelFormat format) -> int {
     case OM_FORMAT_P216:
     case OM_FORMAT_GRAY16:
     case OM_FORMAT_RGBA64:
+    case OM_FORMAT_RGBA_F16:
       return 16;
     default:
       return 8;

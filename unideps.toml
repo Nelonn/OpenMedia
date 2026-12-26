@@ -15,7 +15,7 @@ git = "https://github.com/Nelonn/zlib-ng"
 commit = "788c485d828c017b884946470bff1cc4373cc056"
 strategy = "cmake-install"
 import_name = "ZLIB"
-enabled_if = "OPENMEDIA_PNG || OPENMEDIA_MATROSKA"
+enabled_if = "OPENMEDIA_PNG || OPENMEDIA_MATROSKA || OPENMEDIA_EXR || OPENMEDIA_TIFF || OPENMEDIA_DNG"
 
 [dependencies.webm]
 git = "https://github.com/Nelonn/libwebm"
@@ -43,13 +43,6 @@ tag = "v1.3.6"
 strategy = "cmake-install"
 import_name = "Ogg"
 enabled_if = "OPENMEDIA_OGG"
-
-[dependencies.openexr]
-git = "https://github.com/AcademySoftwareFoundation/openexr"
-tag = "v3.4.4"
-strategy = "cmake-install"
-import_name = "OpenEXR"
-enabled_if = "OPENMEDIA_EXR"
 
 [dependencies.flac]
 git = "https://github.com/Nelonn/flac"
@@ -146,7 +139,7 @@ import_name = "TIFF"
 cmake_options = { tiff-tools = "OFF", tiff-tests = "OFF", tiff-contrib = "OFF", tiff-docs = "OFF", tiff-install = "ON", libdeflate = "OFF", jbig = "OFF", lzma = "OFF", zstd = "OFF" }
 patches = [ "third_party/tiff-jpeg-static.patch" ]
 enabled_if = "OPENMEDIA_TIFF || OPENMEDIA_DNG"
-dependencies = [ "webp", "libjpeg-turbo" ]
+dependencies = [ "zlib", "webp", "libjpeg-turbo" ]
 
 [dependencies.sdl3]
 git = "https://github.com/libsdl-org/SDL"

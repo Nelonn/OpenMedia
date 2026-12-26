@@ -644,6 +644,7 @@ const FormatDescriptor FORMAT_ICNS = {
     .long_name = "Apple ICNS",
     .demuxer_factory = [] { return std::make_unique<ICNSDemuxer>(); },
     .muxer_factory = {},
+    .extensions = "icns",
 };
 
 } // namespace openmedia

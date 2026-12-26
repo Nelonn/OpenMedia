@@ -123,6 +123,11 @@ extern const CodecDescriptor CODEC_BC6H;
 extern const CodecDescriptor CODEC_BC7;
 extern const CodecDescriptor CODEC_RGBE;
 extern const CodecDescriptor CODEC_DNG;
+extern const CodecDescriptor CODEC_EXR;
+extern const CodecDescriptor CODEC_DPX;
+extern const CodecDescriptor CODEC_CINEON;
+extern const CodecDescriptor CODEC_PNM;
+extern const CodecDescriptor CODEC_PFM;
 
 extern const CodecDescriptor CODEC_RAW_VIDEO;
 

@@ -85,6 +85,7 @@ const FormatDescriptor FORMAT_HDR = {
     .long_name = "Radiance HDR (RGBE)",
     .demuxer_factory = [] { return std::make_unique<HDRDemuxer>(); },
     .muxer_factory = {},
+    .extensions = "hdr,rgbe,pic",
 };
 
 } // namespace openmedia

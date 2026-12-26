@@ -87,6 +87,10 @@ auto getCodecMeta(OMCodecId codec_id) -> CodecMeta {
     case OM_CODEC_TGA: return {"TGA", "Truevision TGA", OM_MEDIA_IMAGE};
     case OM_CODEC_EXR: return {"EXR", "OpenEXR", OM_MEDIA_IMAGE};
     case OM_CODEC_DNG: return {"DNG", "Digital Negative", OM_MEDIA_IMAGE};
+    case OM_CODEC_DPX: return {"DPX", "SMPTE 268M Digital Picture Exchange", OM_MEDIA_IMAGE};
+    case OM_CODEC_CINEON: return {"Cineon", "Kodak Cineon", OM_MEDIA_IMAGE};
+    case OM_CODEC_PNM: return {"PNM", "Netpbm PGM / PPM", OM_MEDIA_IMAGE};
+    case OM_CODEC_PFM: return {"PFM", "Portable Float Map", OM_MEDIA_IMAGE};
     case OM_CODEC_RGBE: return {"RGBE", "Radiance RGBE (HDR)", OM_MEDIA_IMAGE};
     case OM_CODEC_BC1: return {"BC1", "BC1 / DXT1 Block Compression", OM_MEDIA_IMAGE};
     case OM_CODEC_BC2: return {"BC2", "BC2 / DXT3 Block Compression", OM_MEDIA_IMAGE};

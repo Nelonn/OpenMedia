@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstring>
 #include <codecs.hpp>
+#include <image/image_samples.hpp>
 #include <image/hdr_common.hpp>
 #include <openmedia/video.hpp>
 #include <vector>
@@ -85,7 +86,7 @@ auto readScanline(const uint8_t* data, size_t size, size_t& pos, uint32_t w,
   return true;
 }
 
-// Decode RGBE/XYZE pixels into tightly packed RGBA64 (half floats).
+// Decode RGBE/XYZE pixels into tightly packed half-float RGBA (OM_FORMAT_RGBA_F16).
 auto decodeRadiance(const uint8_t* data, size_t size, const hdr::Header& hdr,
                     std::vector<uint8_t>& out) -> bool {
   const uint32_t w = hdr.width;
@@ -132,11 +133,25 @@ auto decodeRadiance(const uint8_t* data, size_t size, const hdr::Header& hdr,
   return true;
 }
 
+
+// The picture in another of the RGBA formats (IMAGE_DEC_PIXEL_FORMAT), row by row.
+auto convertedTo(const Picture& pic, OMPixelFormat format) -> Picture {
+  image::RgbaPictureWriter out(format, pic.width, pic.height);
+  for (uint32_t y = 0; y < pic.height; ++y) {
+    image::loadRow(pic, y, out.row());
+    out.store(y);
+  }
+  Picture result = std::move(out.picture());
+  result.transfer_char = pic.transfer_char;
+  return result;
+}
+
 } // namespace
 
 class RGBEDecoder final : public Decoder {
   uint32_t width_ = 0;
   uint32_t height_ = 0;
+  Dictionary extra_;
   bool initialized_ = false;
 
 public:
@@ -149,6 +164,7 @@ public:
     }
     width_ = options.format.video.width;
     height_ = options.format.video.height;
+    extra_ = options.extra;
     initialized_ = true;
     return OM_SUCCESS;
   }
@@ -158,7 +174,7 @@ public:
 
     DecodingInfo info;
     info.media_type = OM_MEDIA_IMAGE;
-    info.video_format = {OM_FORMAT_RGBA64, width_, height_};
+    info.video_format = {image::outputFormat(extra_, OM_FORMAT_RGBA_F16), width_, height_};
     return info;
   }
 
@@ -183,12 +199,16 @@ public:
       return Err(OM_CODEC_DECODE_FAILED);
     }
 
-    Picture pic(OM_FORMAT_RGBA64, width_, height_);
+    Picture pic(OM_FORMAT_RGBA_F16, width_, height_);
+    pic.transfer_char = OM_TRANSFER_LINEAR;
     for (uint32_t y = 0; y < height_; y++) {
       memcpy(pic.planes.data[0] + static_cast<size_t>(y) * pic.planes.linesize[0],
              pixels.data() + static_cast<size_t>(y) * width_ * 8,
              static_cast<size_t>(width_) * 8);
     }
+
+    const OMPixelFormat wanted = image::outputFormat(extra_, OM_FORMAT_RGBA_F16);
+    if (wanted != OM_FORMAT_RGBA_F16) pic = convertedTo(pic, wanted);
 
     Frame frame;
     frame.pts = packet.pts;

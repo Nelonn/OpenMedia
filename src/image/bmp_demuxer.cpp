@@ -4,6 +4,9 @@
 #include <openmedia/format_api.hpp>
 #include <openmedia/packet.hpp>
 #include <openmedia/track.hpp>
+#include <openmedia/metadata_keys.hpp>
+#include <util/still_image_muxer.hpp>
+#include <image/bmp_common.hpp>
 
 namespace openmedia {
 
@@ -90,6 +93,13 @@ public:
 
     track.format.video.width = width_;
     track.format.video.height = height_;
+    track.format.video.format = OM_FORMAT_R8G8B8A8;
+    track.nb_frames = 1;
+    // Pixels per metre across, as the DPI a print would use.
+    const int32_t ppm = static_cast<int32_t>(dib_header[24] | (dib_header[25] << 8) | (dib_header[26] << 16) |
+                                             (static_cast<uint32_t>(dib_header[27]) << 24));
+    if (ppm > 0) track.metadata.setFloat(IMAGE_DPI, static_cast<float>(ppm) * 0.0254f);
+    track.metadata.setInt32(IMAGE_BIT_DEPTH, bit_count_ <= 8 ? 8 : bit_count_ == 16 ? 5 : 8);
 
     tracks_.push_back(track);
 
@@ -119,6 +129,7 @@ public:
   }
 
   auto seek(int32_t stream_idx, int64_t timestamp, SeekMode mode) -> OMError override {
+    packet_read_ = false;
     return OM_SUCCESS; // Single image, no seeking needed
   }
 };
@@ -128,7 +139,8 @@ const FormatDescriptor FORMAT_BMP = {
     .name = "bmp",
     .long_name = "BMP (Bitmap)",
     .demuxer_factory = [] { return std::make_unique<BMPDemuxer>(); },
-    .muxer_factory = {},
+    .muxer_factory = [] { return std::make_unique<StillImageMuxer>(OM_CODEC_BMP); },
+    .extensions = "bmp,dib",
 };
 
 } // namespace openmedia

@@ -184,6 +184,7 @@ const FormatDescriptor FORMAT_GIF = {
     .long_name = "GIF (Graphics Interchange Format)",
     .demuxer_factory = [] { return std::make_unique<GIFDemuxer>(); },
     .muxer_factory = {},
+    .extensions = "gif",
 };
 
 } // namespace openmedia

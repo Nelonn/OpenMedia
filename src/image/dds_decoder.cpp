@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstring>
 #include <codecs.hpp>
+#include <image/image_samples.hpp>
 #include <openmedia/video.hpp>
 #include <cstdint>
 #include <tinyddsloader.h>
@@ -130,12 +131,26 @@ auto decodeCompressedMip(const tinyddsloader::DDSFile::ImageData& img, DXGI fmt,
   return true;
 }
 
+
+// The picture in another of the RGBA formats (IMAGE_DEC_PIXEL_FORMAT), row by row.
+auto convertedTo(const Picture& pic, OMPixelFormat format) -> Picture {
+  image::RgbaPictureWriter out(format, pic.width, pic.height);
+  for (uint32_t y = 0; y < pic.height; ++y) {
+    image::loadRow(pic, y, out.row());
+    out.store(y);
+  }
+  Picture result = std::move(out.picture());
+  result.transfer_char = pic.transfer_char;
+  return result;
+}
+
 } // namespace
 
 class DDSDecoder final : public Decoder {
   uint32_t width_ = 0;
   uint32_t height_ = 0;
   OMPixelFormat output_format_ = OM_FORMAT_R8G8B8A8;
+  Dictionary extra_;
   bool initialized_ = false;
 
 public:
@@ -163,6 +178,8 @@ public:
     }
     width_ = options.format.video.width;
     height_ = options.format.video.height;
+    extra_ = options.extra;
+    if (options.format.codec_id == OM_CODEC_BC6H) output_format_ = image::outputFormat(extra_, OM_FORMAT_RGBA_F16);
     initialized_ = true;
     return OM_SUCCESS;
   }
@@ -201,7 +218,9 @@ public:
     if (!tinyddsloader::DDSFile::IsCompressed(fmt)) {
       return Err(OM_CODEC_NOT_SUPPORTED);
     }
-    output_format_ = isBC6H(fmt) ? OM_FORMAT_RGBA64 : OM_FORMAT_R8G8B8A8;
+    // BC6H blocks decode to half floats; IMAGE_DEC_PIXEL_FORMAT may ask for something else.
+    const OMPixelFormat native = isBC6H(fmt) ? OM_FORMAT_RGBA_F16 : OM_FORMAT_R8G8B8A8;
+    output_format_ = isBC6H(fmt) ? image::outputFormat(extra_, native) : native;
     width_ = w;
     height_ = h;
 
@@ -222,10 +241,11 @@ public:
         return Err(OM_CODEC_DECODE_FAILED);
       }
 
-      Picture pic(output_format_, img->m_width, img->m_height);
+      Picture pic(native, img->m_width, img->m_height);
       if (!decodeCompressedMip(*img, fmt, pic)) {
         return Err(OM_CODEC_NOT_SUPPORTED);
       }
+      if (output_format_ != native) pic = convertedTo(pic, output_format_);
 
       Frame frame;
       frame.pts = packet.pts;
@@ -238,8 +258,9 @@ public:
           const tinyddsloader::DDSFile::ImageData* img = dds.GetImageData(mip_idx, array_idx);
           if (!img || !img->m_mem) continue;
 
-          Picture pic(output_format_, img->m_width, img->m_height);
+          Picture pic(native, img->m_width, img->m_height);
           if (!decodeCompressedMip(*img, fmt, pic)) continue;
+          if (output_format_ != native) pic = convertedTo(pic, output_format_);
 
           Frame frame;
           frame.pts = static_cast<int64_t>(array_idx * mip_count + mip_idx);

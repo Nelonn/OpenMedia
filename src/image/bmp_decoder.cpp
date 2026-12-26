@@ -6,6 +6,10 @@
 #include <vector>
 #include <util/io_util.hpp>
 
+#include <image/bmp_common.hpp>
+#include <openmedia/codec_extra.hpp>
+#include <openmedia/metadata_keys.hpp>
+
 namespace openmedia {
 
 // BITMAPINFOHEADER compression values
@@ -339,7 +343,9 @@ const CodecDescriptor CODEC_BMP = {
     .long_name = "BMP image decoder",
     .vendor = "OpenMedia",
     .flags = NONE,
+    .options = {IMAGE_ENC_CHANNELS, IMAGE_DPI},
     .decoder_factory = [] { return std::make_unique<BMPDecoder>(); },
+    .encoder_factory = [] { return createBMPEncoder(); },
 };
 
 } // namespace openmedia

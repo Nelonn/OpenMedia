@@ -1,5 +1,6 @@
 #include <util/io_util.hpp>
 #include <openmedia/format_detector.hpp>
+#include <string>
 
 namespace openmedia {
 
@@ -10,6 +11,47 @@ auto FormatDetector::detect(std::span<const uint8_t> data) const -> DetectedForm
   for (const auto& detector : detectors_) {
     DetectedFormat format = detector(data);
     if (!format.isUnknown()) return format;
+  }
+  return DetectedFormat::unknown();
+}
+
+namespace {
+
+auto lowerExtension(std::string_view path) -> std::string {
+  const size_t slash = path.find_last_of("/\\");
+  const std::string_view name = slash == std::string_view::npos ? path : path.substr(slash + 1);
+  const size_t dot = name.find_last_of('.');
+  const std::string_view ext = dot == std::string_view::npos ? name : name.substr(dot + 1);
+  std::string out(ext);
+  for (char& c : out) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return out;
+}
+
+// TGA has no magic number: an 18-byte header whose fields agree with each other.
+auto plausibleTga(std::span<const uint8_t> data) -> bool {
+  if (data.size() < 18) return false;
+  const uint8_t color_map_type = data[1];
+  const uint8_t type = data[2];
+  const uint8_t depth = data[16];
+  if (color_map_type > 1) return false;
+  if (type != 1 && type != 2 && type != 3 && type != 9 && type != 10 && type != 11) return false;
+  if ((type == 1 || type == 9) && color_map_type != 1) return false;
+  if (depth != 8 && depth != 15 && depth != 16 && depth != 24 && depth != 32) return false;
+  const uint16_t width = static_cast<uint16_t>(data[12] | (data[13] << 8));
+  const uint16_t height = static_cast<uint16_t>(data[14] | (data[15] << 8));
+  return width != 0 && height != 0;
+}
+
+} // namespace
+
+auto FormatDetector::detect(std::span<const uint8_t> data, std::string_view path) const -> DetectedFormat {
+  const DetectedFormat by_content = detect(data);
+  if (!by_content.isUnknown()) return by_content;
+  const std::string ext = lowerExtension(path);
+  if ((ext == "tga" || ext == "targa" || ext == "icb" || ext == "vda" || ext == "vst") && plausibleTga(data)) {
+    return DetectedFormat::fromContainer(OM_CONTAINER_TGA);
   }
   return DetectedFormat::unknown();
 }
@@ -166,6 +208,15 @@ void FormatDetector::addStandardImages() {
       return DetectedFormat::fromContainer(OM_CONTAINER_TIFF);
     }
     if (v0 == magic_u32(0x76, 0x2F, 0x31, 0x01)) return DetectedFormat::fromContainer(OM_CONTAINER_EXR);
+    // DPX: "SDPX" in the file's byte order.
+    if (v0 == magic_u32('S', 'D', 'P', 'X') || v0 == magic_u32('X', 'P', 'D', 'S')) return DetectedFormat::fromContainer(OM_CONTAINER_DPX);
+    // Cineon: 0x802A5FD7, either byte order.
+    if (v0 == magic_u32(0x80, 0x2A, 0x5F, 0xD7) || v0 == magic_u32(0xD7, 0x5F, 0x2A, 0x80)) return DetectedFormat::fromContainer(OM_CONTAINER_CINEON);
+    // Netpbm: "P2", "P3", "P5", "P6" (and the float map's "PF" / "Pf"), then whitespace.
+    if (data[0] == 'P' && (data[2] == ' ' || data[2] == '\t' || data[2] == '\r' || data[2] == '\n')) {
+      if (data[1] == '2' || data[1] == '3' || data[1] == '5' || data[1] == '6') return DetectedFormat::fromContainer(OM_CONTAINER_PNM);
+      if (data[1] == 'F' || data[1] == 'f') return DetectedFormat::fromContainer(OM_CONTAINER_PFM);
+    }
     if (v0 == magic_u32('i', 'c', 'n', 's')) return DetectedFormat::fromContainer(OM_CONTAINER_ICNS);
     if (v0 == magic_u32('D', 'D', 'S', ' ')) return DetectedFormat::fromContainer(OM_CONTAINER_DDS);
     if (v0 == magic_u32('#', '?', 'R', 'A') || v0 == magic_u32('#', '?', 'R', 'G'))

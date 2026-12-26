@@ -351,8 +351,41 @@ if (OPENMEDIA_OGG)
     target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_OGG)
 endif ()
 
+target_sources(OpenMedia PRIVATE src/image/image_samples.hpp)
+
 if (OPENMEDIA_EXR)
-    target_link_libraries(OpenMedia PRIVATE OpenEXR::OpenEXR)
+    # OpenMedia's own reader and writer: zlib is the only library it needs.
+    target_link_libraries(OpenMedia PRIVATE ZLIB::ZLIB)
+    target_sources(OpenMedia PRIVATE
+            src/image/exr_common.hpp
+            src/image/exr_demuxer.cpp
+            src/image/exr_decoder.cpp
+            src/image/exr_encoder.cpp)
+    target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_EXR)
+endif ()
+
+if (OPENMEDIA_DPX)
+    target_sources(OpenMedia PRIVATE
+            src/image/dpx_common.hpp
+            src/image/dpx_demuxer.cpp
+            src/image/dpx_decoder.cpp
+            src/image/dpx_encoder.cpp
+            src/image/cineon_demuxer.cpp
+            src/image/cineon_decoder.cpp
+            src/image/cineon_encoder.cpp)
+    target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_DPX)
+endif ()
+
+if (OPENMEDIA_PNM)
+    target_sources(OpenMedia PRIVATE
+            src/image/pnm_common.hpp
+            src/image/pnm_demuxer.cpp
+            src/image/pnm_decoder.cpp
+            src/image/pnm_encoder.cpp
+            src/image/pfm_demuxer.cpp
+            src/image/pfm_decoder.cpp
+            src/image/pfm_encoder.cpp)
+    target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_PNM)
 endif ()
 
 if (OPENMEDIA_FLAC)
@@ -408,6 +441,7 @@ endif ()
 if (OPENMEDIA_BMP)
     target_sources(OpenMedia PRIVATE src/image/bmp_demuxer.cpp)
     target_sources(OpenMedia PRIVATE src/image/bmp_decoder.cpp)
+    target_sources(OpenMedia PRIVATE src/image/bmp_encoder.cpp)
     target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_BMP)
 endif ()
 
@@ -444,6 +478,7 @@ if (OPENMEDIA_TGA)
     target_link_libraries(OpenMedia PRIVATE tga::tga)
     target_sources(OpenMedia PRIVATE src/image/tga_demuxer.cpp)
     target_sources(OpenMedia PRIVATE src/image/tga_decoder.cpp)
+    target_sources(OpenMedia PRIVATE src/image/tga_encoder.cpp)
     target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_TGA)
 endif ()
 
@@ -498,6 +533,7 @@ if (OPENMEDIA_TIFF OR OPENMEDIA_DNG)
     if (OPENMEDIA_TIFF)
         target_sources(OpenMedia PRIVATE src/image/tiff_demuxer.cpp)
         target_sources(OpenMedia PRIVATE src/image/tiff_decoder.cpp)
+        target_sources(OpenMedia PRIVATE src/image/tiff_encoder.cpp)
         target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_TIFF)
     endif ()
     if (OPENMEDIA_DNG)

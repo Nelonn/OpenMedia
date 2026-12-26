@@ -25,6 +25,70 @@ constexpr Key CODEC_DEC_APPLY_FILM_GRAIN = "apply_film_grain";
 // IDCT work. Other decoders ignore the hint.
 constexpr Key IMAGE_DEC_MIN_WIDTH = "image.min_width";
 constexpr Key IMAGE_DEC_MIN_HEIGHT = "image.min_height";
+// int32 - The OMPixelFormat the caller wants the picture in, when the decoder
+// can give it: OM_FORMAT_R8G8B8A8, OM_FORMAT_RGBA64, OM_FORMAT_RGBA_F16 or
+// OM_FORMAT_RGBA_F32. Absent, a decoder hands out its file's own depth (an
+// 8-bit file R8G8B8A8, 10- to 16-bit integers RGBA64, half floats RGBA_F16,
+// 32-bit floats and integers RGBA_F32). Integer formats take floats clamped to
+// 0..1 and rounded; samples are never otherwise transformed. The decoders of
+// DPX, Cineon, EXR, PNM, PFM, TIFF, Radiance HDR and BC6H take the key;
+// others ignore it, so check the frame's Picture::format.
+constexpr Key IMAGE_DEC_PIXEL_FORMAT = "image.pixel_format";
+
+// Image encoders
+// A still's packet is the whole file, so what the file says about itself
+// (description, software, timecode, DPI, DPX transfer, EXR chromaticities...)
+// goes to the encoder too: image encoders read EncoderOptions::extra under the
+// keys of metadata_keys.hpp that their format can store, the same keys their
+// demuxers report on Track::metadata. Pictures come in as R8G8B8A8, B8G8R8A8,
+// RGBA64, RGBA_F16, RGBA_F32, GRAY8 or GRAY16, straight alpha; every encoder
+// takes each of them and converts to its file's samples (integer samples:
+// clamped to 0..1, scaled to the largest code and rounded).
+// int32 - Samples per pixel to store: 1 grey (Rec. 709 luma), 2 grey and
+// alpha, 3 RGB, 4 RGBA; a format without the asked layout takes the nearest it
+// has (BMP 3 or 4, Cineon 1 or 3, PNM 1 or 3). Absent: 4 when the format keeps
+// alpha and some pixel of the picture is not opaque, else 3 (1 for a GRAY
+// picture where the format has grey)
+constexpr Key IMAGE_ENC_CHANNELS = "image.channels";
+// int32 - Bits per stored sample. Absent: the format's usual depth -- DPX and
+// Cineon 10, EXR 16 (half), TIFF and PNM 8 for an 8-bit picture and 16 for a
+// deeper one, PFM 32, everything else 8. DPX 8/10/12/16/32, Cineon 8/10/16,
+// TIFF 8/16/32, EXR 16/32, PNM 8/16
+constexpr Key IMAGE_ENC_BIT_DEPTH = "image.bit_depth";
+// bool - Floating-point samples (TIFF, EXR; DPX at 32 bits): a bit depth of
+// 16 is half, 32 float. EXR is always float; absent elsewhere: integers
+constexpr Key IMAGE_ENC_FLOAT = "image.float";
+// bool - The format's usual lossless compression (TGA RLE, TIFF LZW, EXR ZIP);
+// false stores the samples raw. Default true
+constexpr Key IMAGE_ENC_COMPRESS = "image.compress";
+// bool - Byte order where the format has a choice: DPX (default big-endian),
+// PFM (default little-endian), TIFF (default little-endian)
+constexpr Key IMAGE_ENC_BIG_ENDIAN = "image.big_endian";
+
+// TIFF
+// int32 - Compression scheme by its TIFF code: 1 none, 5 LZW, 8 Deflate (zlib),
+// 32773 PackBits. Overrides IMAGE_ENC_COMPRESS
+constexpr Key TIFF_ENC_COMPRESSION = "tiff.compression";
+// bool - Horizontal differencing (integers) or the floating-point predictor
+// (floats) ahead of LZW or Deflate (default true)
+constexpr Key TIFF_ENC_PREDICTOR = "tiff.predictor";
+// int32 - Rows per strip; absent or 0 aims at about 64 KiB a strip
+constexpr Key TIFF_ENC_ROWS_PER_STRIP = "tiff.rows_per_strip";
+
+// OpenEXR
+// int32 - Compression by its EXR code: 0 none, 1 RLE, 2 ZIPS (one line a
+// block), 3 ZIP (16 lines). Overrides IMAGE_ENC_COMPRESS (true is ZIP)
+constexpr Key EXR_ENC_COMPRESSION = "exr.compression";
+
+// DPX
+// int32 - How samples fill 32-bit words: 0 packed (no padding), 1 filled
+// method A (padding at the low end, the default), 2 filled method B (at the
+// high end). 8, 16 and 32-bit samples are never padded
+constexpr Key DPX_ENC_PACKING = "dpx.packing";
+
+// PNM
+// bool - Write the samples as decimal text (P2 / P3) instead of binary (P5 / P6)
+constexpr Key PNM_ENC_ASCII = "pnm.ascii";
 
 // Video encoders
 // int32 - Speed/quality trade-off as a 1-7 scale: 1 is the fastest, 7 spends

@@ -89,6 +89,9 @@ auto decode(OMContainerId container, const std::vector<uint8_t>& bytes, const Di
   DecoderOptions options;
   options.format = out.track.format;
   options.extra = extra;
+  // Deep files (16-bit TIFF) come out at their own depth unless asked: the checks here are in
+  // 8-bit codes.
+  if (!options.extra.contains(IMAGE_DEC_PIXEL_FORMAT)) options.extra.setInt32(IMAGE_DEC_PIXEL_FORMAT, OM_FORMAT_R8G8B8A8);
   if (const OMError err = decoder->configure(options); err != OM_SUCCESS) {
     out.error = err;
     return out;
@@ -451,11 +454,10 @@ void testTIFF() {
                                               {{128, 128, 128, 128, 128, 128}})),
                2, 2, {{128, 128, 128, 255}, {128, 128, 128, 255}, {128, 128, 128, 255}, {128, 128, 128, 255}}, 3);
 
-  // Floating-point samples: refused, not garbage.
-  if (decode(OM_CONTAINER_TIFF, tiff(1, 1, {{BITS, SHORT, {32}}, {PHOTOMETRIC, SHORT, {1}}, {SAMPLEFORMAT, SHORT, {3}}}, {{0, 0, 0x80, 0x3F}})).error ==
-      OM_SUCCESS) {
-    fail("tiff float: decoded");
-  }
+  // Floating-point samples (1.0f), asked for in 8 bits (tiff_codec checks the float output).
+  expectPixels("tiff float",
+               decode(OM_CONTAINER_TIFF, tiff(1, 1, {{BITS, SHORT, {32}}, {PHOTOMETRIC, SHORT, {1}}, {SAMPLEFORMAT, SHORT, {3}}}, {{0, 0, 0x80, 0x3F}})),
+               1, 1, {Wh});
 
   // Strip data cut short must fail; so must a strip that claims more than the file holds.
   const auto rgb = tiff(4, 4, {{BITS, SHORT, {8, 8, 8}}, {PHOTOMETRIC, SHORT, {2}}, {SPP, SHORT, {3}}}, {std::vector<uint8_t>(48, 77)});

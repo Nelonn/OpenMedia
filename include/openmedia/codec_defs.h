@@ -94,6 +94,10 @@ OM_ENUM(OMCodecId, uint32_t) {
   OM_CODEC_RGBE = OM_MAGIC('RGBE'),
   OM_CODEC_EXR = OM_MAGIC_RAW(0x76, 0x2F, 0x31, 0x01),
   OM_CODEC_DNG = OM_MAGIC('DNG '),
+  OM_CODEC_DPX = OM_MAGIC('DPX '),    // SMPTE 268M Digital Picture Exchange
+  OM_CODEC_CINEON = OM_MAGIC('CIN '), // Kodak Cineon
+  OM_CODEC_PNM = OM_MAGIC('PNM '),    // Netpbm greymaps and pixmaps (PGM, PPM)
+  OM_CODEC_PFM = OM_MAGIC('PFM '),    // Portable Float Map
 
   OM_CODEC_SUBRIP = OM_MAGIC('subr'),
   OM_CODEC_SRT = OM_CODEC_SUBRIP,

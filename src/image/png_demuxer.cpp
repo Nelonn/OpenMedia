@@ -122,6 +122,7 @@ const FormatDescriptor FORMAT_PNG = {
     .long_name = "PNG (Portable Network Graphics)",
     .demuxer_factory = [] { return std::make_unique<PNGDemuxer>(); },
     .muxer_factory = [] { return createPNGMuxer(); },
+    .extensions = "png,apng",
 };
 
 } // namespace openmedia

@@ -58,7 +58,13 @@ OM_ENUM(OMPixelFormat, uint32_t) {
     OM_FORMAT_Y210 = OM_MAGIC('Y210'),
     OM_FORMAT_Y216 = OM_MAGIC('Y216'),
     OM_FORMAT_RGB32 = OM_MAGIC('BGR '),
+    // Packed R, G, B, A, 16-bit unsigned samples in host order (0..65535 is 0..1), straight alpha.
     OM_FORMAT_RGBA64 = OM_MAGIC('RG64'),
+    // Packed R, G, B, A in IEEE floats, straight alpha, values as the file holds them (scene-linear
+    // EXR, PFM and float TIFF go above 1 and below 0): half floats (8 bytes a pixel) and 32-bit
+    // floats (16 bytes a pixel), host order.
+    OM_FORMAT_RGBA_F16 = OM_MAGIC('RGAh'),
+    OM_FORMAT_RGBA_F32 = OM_MAGIC('RGAf'),
     OM_FORMAT_PAL8 = OM_MAGIC('PAL8'),
 };
 
@@ -211,8 +217,11 @@ inline auto getBytesPerPixel(OMPixelFormat fmt, uint8_t plane_idx) noexcept -> u
     case OM_FORMAT_Y216:
       return 4;
     case OM_FORMAT_RGBA64:
+    case OM_FORMAT_RGBA_F16:
     case OM_FORMAT_Y416:
       return 8;
+    case OM_FORMAT_RGBA_F32:
+      return 16;
     case OM_FORMAT_PAL8:
       return plane_idx == 0 ? 1 : 4;
     default:
@@ -227,6 +236,8 @@ inline auto getNumPlanes(OMPixelFormat fmt) noexcept -> uint32_t {
     case OM_FORMAT_B8G8R8A8:
     case OM_FORMAT_RGB32:
     case OM_FORMAT_RGBA64:
+    case OM_FORMAT_RGBA_F16:
+    case OM_FORMAT_RGBA_F32:
     case OM_FORMAT_GRAY8:
     case OM_FORMAT_GRAY16:
     case OM_FORMAT_AYUV:

@@ -194,6 +194,7 @@ const FormatDescriptor FORMAT_DNG = {
     .long_name = "DNG (Digital Negative)",
     .demuxer_factory = [] { return std::make_unique<DNGDemuxer>(); },
     .muxer_factory = {},
+    .extensions = "dng",
 };
 
 } // namespace openmedia

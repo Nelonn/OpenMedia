@@ -360,6 +360,7 @@ const FormatDescriptor FORMAT_DDS = {
     .long_name = "DDS (DirectDraw Surface)",
     .demuxer_factory = [] { return std::make_unique<DDSDemuxer>(); },
     .muxer_factory = {},
+    .extensions = "dds",
 };
 
 } // namespace openmedia

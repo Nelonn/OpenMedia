@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstring>
 #include <codecs.hpp>
+#include <image/image_samples.hpp>
 #include <cstdarg>
 #include <cstdio>
 #include <openmedia/log.hpp>
@@ -10,6 +11,8 @@
 #include <util/io_util.hpp>
 
 namespace openmedia {
+
+auto createTIFFEncoder() -> std::unique_ptr<Encoder>; // tiff_encoder.cpp
 
 struct TIFFMemoryData {
   const uint8_t* data = nullptr;
@@ -142,10 +145,12 @@ struct TIFFLayout {
 class TIFFDecoder final : public Decoder {
   uint32_t width_ = 0;
   uint32_t height_ = 0;
+  OMPixelFormat track_format_ = OM_FORMAT_R8G8B8A8;
+  Dictionary extra_;
   bool initialized_ = false;
 
   // Reads the tags the plain-sample path understands. False means the image
-  // needs libtiff's RGBA converter (YCbCr, CMYK, CIE Lab, float samples, ...).
+  // needs libtiff's RGBA converter (YCbCr, CMYK, CIE Lab, LogLuv, ...).
   static auto read_layout(TIFF* tiff, TIFFLayout& l) -> bool {
     TIFFGetFieldDefaulted(tiff, TIFFTAG_BITSPERSAMPLE, &l.bits);
     TIFFGetFieldDefaulted(tiff, TIFFTAG_SAMPLESPERPIXEL, &l.samples);
@@ -155,8 +160,18 @@ class TIFFDecoder final : public Decoder {
       l.photometric = l.samples >= 3 ? PHOTOMETRIC_RGB : PHOTOMETRIC_MINISBLACK;
     }
 
-    if (l.sample_format != SAMPLEFORMAT_UINT) return false;
-    if (l.bits == 0 || l.bits > 16 || (l.bits > 8 && l.bits != 16)) return false;
+    switch (l.sample_format) {
+      case SAMPLEFORMAT_UINT:
+        if (l.bits == 0 || (l.bits > 8 && l.bits != 16 && l.bits != 32)) return false;
+        break;
+      case SAMPLEFORMAT_INT:
+        if (l.bits != 8 && l.bits != 16 && l.bits != 32) return false;
+        break;
+      case SAMPLEFORMAT_IEEEFP:
+        if (l.bits != 16 && l.bits != 32) return false;
+        break;
+      default: return false;
+    }
     if (l.planar != PLANARCONFIG_CONTIG && l.planar != PLANARCONFIG_SEPARATE) return false;
 
     switch (l.photometric) {
@@ -165,7 +180,7 @@ class TIFFDecoder final : public Decoder {
       case PHOTOMETRIC_RGB: l.color_samples = 3; break;
       case PHOTOMETRIC_PALETTE: {
         l.color_samples = 1;
-        if (l.bits > 8) return false;
+        if (l.sample_format != SAMPLEFORMAT_UINT || l.bits > 16) return false;
         uint16_t *r = nullptr, *g = nullptr, *b = nullptr;
         if (!TIFFGetField(tiff, TIFFTAG_COLORMAP, &r, &g, &b) || !r || !g || !b) return false;
         l.colormap[0] = r;
@@ -263,76 +278,122 @@ class TIFFDecoder final : public Decoder {
     return true;
   }
 
-  static auto sample(const uint8_t* row, uint64_t index, uint16_t bits) -> uint32_t {
-    switch (bits) {
+  // Sample `index` of a decoded row as a float: unsigned integers divided by their largest code,
+  // signed ones by their largest positive code (negatives stay negative), floats as they are.
+  static auto sample(const TIFFLayout& l, const uint8_t* row, uint64_t index) -> float {
+    if (l.sample_format == SAMPLEFORMAT_IEEEFP) {
+      if (l.bits == 16) {
+        uint16_t h;
+        std::memcpy(&h, row + index * 2, 2); // libtiff already swapped to host order
+        return image::halfToFloat(h);
+      }
+      float f;
+      std::memcpy(&f, row + index * 4, 4);
+      return f;
+    }
+    if (l.sample_format == SAMPLEFORMAT_INT) {
+      switch (l.bits) {
+        case 8: return static_cast<float>(static_cast<int8_t>(row[index])) / 127.0f;
+        case 16: {
+          int16_t v;
+          std::memcpy(&v, row + index * 2, 2);
+          return static_cast<float>(v) / 32767.0f;
+        }
+        default: {
+          int32_t v;
+          std::memcpy(&v, row + index * 4, 4);
+          return static_cast<float>(static_cast<double>(v) / 2147483647.0);
+        }
+      }
+    }
+    return static_cast<float>(code(l, row, index)) / static_cast<float>(maxCode(l.bits));
+  }
+
+  static auto maxCode(uint16_t bits) -> double {
+    return bits >= 32 ? 4294967295.0 : static_cast<double>((uint64_t {1} << bits) - 1);
+  }
+
+  // An unsigned sample's code (sub-byte samples are MSB first).
+  static auto code(const TIFFLayout& l, const uint8_t* row, uint64_t index) -> uint32_t {
+    switch (l.bits) {
       case 8: return row[index];
       case 16: {
         uint16_t v;
-        std::memcpy(&v, row + index * 2, 2); // libtiff already swapped to host order
+        std::memcpy(&v, row + index * 2, 2);
+        return v;
+      }
+      case 32: {
+        uint32_t v;
+        std::memcpy(&v, row + index * 4, 4);
         return v;
       }
       default: {
-        const uint64_t bit = index * bits;
+        const uint64_t bit = index * l.bits;
         const uint32_t byte = row[bit / 8];
-        return (byte >> (8 - bits - bit % 8)) & ((1u << bits) - 1);
+        return (byte >> (8 - l.bits - bit % 8)) & ((1u << l.bits) - 1);
       }
     }
   }
 
-  static auto to8(uint32_t v, uint16_t bits) -> uint8_t {
-    if (bits == 8) return static_cast<uint8_t>(v);
-    const uint32_t max = (1u << bits) - 1;
-    return static_cast<uint8_t>((v * 255 + max / 2) / max);
+  // The file's own depth as an RGBA picture (IMAGE_DEC_PIXEL_FORMAT aside).
+  static auto native(const TIFFLayout& l) -> OMPixelFormat {
+    if (l.photometric == PHOTOMETRIC_PALETTE) return l.bits > 8 && !l.colormap_8bit ? OM_FORMAT_RGBA64 : OM_FORMAT_R8G8B8A8;
+    if (l.sample_format == SAMPLEFORMAT_IEEEFP) return l.bits == 16 ? OM_FORMAT_RGBA_F16 : OM_FORMAT_RGBA_F32;
+    if (l.bits <= 8) return OM_FORMAT_R8G8B8A8;
+    if (l.bits <= 16) return OM_FORMAT_RGBA64;
+    return OM_FORMAT_RGBA_F32;
   }
 
-  static void convert(const TIFFLayout& l, const std::vector<uint8_t>& raster, Picture& pic) {
+  // Associated alpha is divided out: pictures leave OpenMedia with straight alpha.
+  static void unpremultiply(float* px) {
+    const float a = px[3];
+    if (a > 0.0f && a < 1.0f) {
+      for (int c = 0; c < 3; ++c) px[c] /= a;
+    }
+  }
+
+  static void convert(const TIFFLayout& l, const std::vector<uint8_t>& raster, image::RgbaPictureWriter& out) {
     const uint64_t row_bytes = l.rowBytes();
     const uint64_t plane_bytes = row_bytes * l.height;
     for (uint32_t y = 0; y < l.height; ++y) {
-      uint8_t* dst = pic.planes.data[0] + static_cast<size_t>(y) * pic.planes.linesize[0];
+      float* dst = out.row();
       const uint8_t* row = raster.data() + y * row_bytes;
       // Sample s of pixel x, wherever the planar configuration put it.
-      const auto get = [&](uint32_t x, uint32_t s) -> uint32_t {
-        if (l.planar == PLANARCONFIG_CONTIG) return sample(row, static_cast<uint64_t>(x) * l.samples + s, l.bits);
-        return sample(row + s * plane_bytes, x, l.bits);
+      const auto plane = [&](uint32_t s) { return l.planar == PLANARCONFIG_CONTIG ? row : row + s * plane_bytes; };
+      const auto index = [&](uint32_t x, uint32_t s) -> uint64_t {
+        return l.planar == PLANARCONFIG_CONTIG ? static_cast<uint64_t>(x) * l.samples + s : x;
       };
+      const auto get = [&](uint32_t x, uint32_t s) -> float { return sample(l, plane(s), index(x, s)); };
       for (uint32_t x = 0; x < l.width; ++x) {
-        uint8_t r, g, b;
+        float* px = dst + static_cast<size_t>(x) * 4;
         if (l.photometric == PHOTOMETRIC_RGB) {
-          r = to8(get(x, 0), l.bits);
-          g = to8(get(x, 1), l.bits);
-          b = to8(get(x, 2), l.bits);
+          px[0] = get(x, 0);
+          px[1] = get(x, 1);
+          px[2] = get(x, 2);
         } else if (l.photometric == PHOTOMETRIC_PALETTE) {
-          const uint32_t i = get(x, 0); // < 2^bits, the colormap's length
-          const int shift = l.colormap_8bit ? 0 : 8;
-          r = static_cast<uint8_t>(l.colormap[0][i] >> shift);
-          g = static_cast<uint8_t>(l.colormap[1][i] >> shift);
-          b = static_cast<uint8_t>(l.colormap[2][i] >> shift);
+          const uint32_t i = code(l, plane(0), index(x, 0)); // < 2^bits, the colormap's length
+          const float scale = l.colormap_8bit ? 255.0f : 65535.0f;
+          px[0] = static_cast<float>(l.colormap[0][i]) / scale;
+          px[1] = static_cast<float>(l.colormap[1][i]) / scale;
+          px[2] = static_cast<float>(l.colormap[2][i]) / scale;
         } else {
-          uint8_t v = to8(get(x, 0), l.bits);
-          if (l.photometric == PHOTOMETRIC_MINISWHITE) v = 255 - v;
-          r = g = b = v;
+          float v = get(x, 0);
+          if (l.photometric == PHOTOMETRIC_MINISWHITE) v = 1.0f - v;
+          px[0] = px[1] = px[2] = v;
         }
-        uint8_t a = 255;
+        px[3] = 1.0f;
         if (l.alpha_sample >= 0) {
-          a = to8(get(x, static_cast<uint32_t>(l.alpha_sample)), l.bits);
-          if (l.premultiplied && a != 0 && a != 255) {
-            r = static_cast<uint8_t>(std::min(255, (r * 255 + a / 2) / a));
-            g = static_cast<uint8_t>(std::min(255, (g * 255 + a / 2) / a));
-            b = static_cast<uint8_t>(std::min(255, (b * 255 + a / 2) / a));
-          }
+          px[3] = get(x, static_cast<uint32_t>(l.alpha_sample));
+          if (l.premultiplied) unpremultiply(px);
         }
-        dst[x * 4 + 0] = r;
-        dst[x * 4 + 1] = g;
-        dst[x * 4 + 2] = b;
-        dst[x * 4 + 3] = a;
       }
+      out.store(y);
     }
   }
 
   // Everything else libtiff can turn into RGBA: YCbCr (subsampled too), CMYK,
   // CIE Lab, LogLuv, old-style JPEG. Its output has premultiplied alpha.
-  static auto decode_rgba(TIFF* tiff, uint32_t width, uint32_t height, Picture& pic) -> OMError {
+  static auto decode_rgba(TIFF* tiff, uint32_t width, uint32_t height, image::RgbaPictureWriter& out) -> OMError {
     char message[1024] = {};
     if (!TIFFRGBAImageOK(tiff, message)) return OM_CODEC_NOT_SUPPORTED;
     std::vector<uint32_t> raster(static_cast<size_t>(width) * height);
@@ -340,22 +401,18 @@ class TIFFDecoder final : public Decoder {
       return OM_CODEC_DECODE_FAILED;
     }
     for (uint32_t y = 0; y < height; ++y) {
-      uint8_t* dst = pic.planes.data[0] + static_cast<size_t>(y) * pic.planes.linesize[0];
+      float* dst = out.row();
       const uint32_t* src = raster.data() + static_cast<size_t>(y) * width;
       for (uint32_t x = 0; x < width; ++x) {
         const uint32_t p = src[x];
-        const uint8_t a = static_cast<uint8_t>(TIFFGetA(p));
-        uint8_t r = static_cast<uint8_t>(TIFFGetR(p)), g = static_cast<uint8_t>(TIFFGetG(p)), b = static_cast<uint8_t>(TIFFGetB(p));
-        if (a != 0 && a != 255) {
-          r = static_cast<uint8_t>(std::min(255, (r * 255 + a / 2) / a));
-          g = static_cast<uint8_t>(std::min(255, (g * 255 + a / 2) / a));
-          b = static_cast<uint8_t>(std::min(255, (b * 255 + a / 2) / a));
-        }
-        dst[x * 4 + 0] = r;
-        dst[x * 4 + 1] = g;
-        dst[x * 4 + 2] = b;
-        dst[x * 4 + 3] = a;
+        float* px = dst + static_cast<size_t>(x) * 4;
+        px[0] = static_cast<float>(TIFFGetR(p)) / 255.0f;
+        px[1] = static_cast<float>(TIFFGetG(p)) / 255.0f;
+        px[2] = static_cast<float>(TIFFGetB(p)) / 255.0f;
+        px[3] = static_cast<float>(TIFFGetA(p)) / 255.0f;
+        unpremultiply(px);
       }
+      out.store(y);
     }
     return OM_SUCCESS;
   }
@@ -371,6 +428,9 @@ public:
     initialized_ = true;
     width_ = options.format.video.width;
     height_ = options.format.video.height;
+    // The demuxer names the file's depth; without it, 8 bits.
+    track_format_ = image::isRgbaOutput(options.format.video.format) ? options.format.video.format : OM_FORMAT_R8G8B8A8;
+    extra_ = options.extra;
     return OM_SUCCESS;
   }
 
@@ -379,13 +439,13 @@ public:
 
     DecodingInfo info;
     info.media_type = OM_MEDIA_IMAGE;
-    info.video_format = {OM_FORMAT_R8G8B8A8, width_, height_};
+    info.video_format = {image::outputFormat(extra_, track_format_), width_, height_};
     return info;
   }
 
   void flush() override {}
 
-  // Always produces R8G8B8A8 with straight (unassociated) alpha.
+  // RGBA at the file's depth (or as IMAGE_DEC_PIXEL_FORMAT asks), straight (unassociated) alpha.
   auto decode(const Packet& packet) -> Result<std::vector<Frame>, OMError> override {
     std::vector<Frame> frames;
 
@@ -416,17 +476,21 @@ public:
 
     width_ = layout.width;
     height_ = layout.height;
-    Picture pic(OM_FORMAT_R8G8B8A8, layout.width, layout.height);
 
-    if (read_layout(tiff, layout)) {
+    const bool plain = read_layout(tiff, layout);
+    image::RgbaPictureWriter out(image::outputFormat(extra_, plain ? native(layout) : OM_FORMAT_R8G8B8A8), layout.width,
+                                 layout.height);
+    if (plain) {
       std::vector<uint8_t> raster;
       if (!read_raster(tiff, layout, raster)) {
         return Err(OM_CODEC_DECODE_FAILED);
       }
-      convert(layout, raster, pic);
-    } else if (const OMError err = decode_rgba(tiff, layout.width, layout.height, pic); err != OM_SUCCESS) {
+      convert(layout, raster, out);
+    } else if (const OMError err = decode_rgba(tiff, layout.width, layout.height, out); err != OM_SUCCESS) {
       return Err(err);
     }
+    Picture pic = std::move(out.picture());
+    if (layout.sample_format == SAMPLEFORMAT_IEEEFP) pic.transfer_char = OM_TRANSFER_LINEAR;
 
     Frame frame;
     frame.pts = packet.pts;
@@ -446,6 +510,7 @@ const CodecDescriptor CODEC_TIFF = {
     .vendor = "libtiff",
     .flags = NONE,
     .decoder_factory = [] { return std::make_unique<TIFFDecoder>(); },
+    .encoder_factory = [] { return createTIFFEncoder(); },
 };
 
 } // namespace openmedia
