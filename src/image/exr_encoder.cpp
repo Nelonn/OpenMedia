@@ -1,5 +1,7 @@
 #include <zlib.h>
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <codecs.hpp>
 #include <cstdio>
 #include <cstring>
@@ -61,6 +63,7 @@ class EXREncoder final : public Encoder {
   bool have_chromaticities_ = false;
   float chromaticities_[8] = {};
   std::vector<std::pair<std::string, std::string>> strings_;
+  int threads_ = 0; // CODEC_THREADS: 0 automatic, 1 one thread
   bool initialized_ = false;
 
 public:
@@ -109,6 +112,7 @@ public:
       strings_.emplace_back(std::string(name), std::string(*text));
     }
     std::sort(strings_.begin(), strings_.end());
+    threads_ = std::max(0, extra.getInt32(CODEC_THREADS, 0));
     initialized_ = true;
     return OM_SUCCESS;
   }
@@ -189,54 +193,93 @@ public:
     const size_t width = pic.width;
     const size_t ps = exr::pixelSize(type_);
     const size_t bytes_per_line = width * ps * channels.size();
-    std::vector<float> row(width * 4);
-    std::vector<uint8_t> raw, tmp, payload;
-    for (size_t chunk = 0; chunk < chunks; ++chunk) {
-      const uint32_t y0 = static_cast<uint32_t>(chunk) * static_cast<uint32_t>(block_lines);
-      const uint32_t lines = std::min<uint32_t>(static_cast<uint32_t>(block_lines), height - y0);
-      raw.assign(static_cast<size_t>(lines) * bytes_per_line, 0);
-      for (uint32_t l = 0; l < lines; ++l) {
-        image::loadRow(pic, y0 + l, row.data());
-        uint8_t* line = raw.data() + static_cast<size_t>(l) * bytes_per_line;
-        for (size_t c = 0; c < channels.size(); ++c) {
-          uint8_t* plane = line + c * width * ps;
-          const int src = channels[c].second;
-          for (size_t x = 0; x < width; ++x) {
-            const float* p = &row[x * 4];
-            const float value = src == 4 ? image::luma709(p[0], p[1], p[2]) : p[src];
-            if (type_ == exr::HALF) {
-              const uint16_t h = image::floatToHalf(value);
-              plane[x * 2] = static_cast<uint8_t>(h);
-              plane[x * 2 + 1] = static_cast<uint8_t>(h >> 8);
-            } else {
-              uint32_t bits;
-              std::memcpy(&bits, &value, 4);
-              for (int i = 0; i < 4; ++i) plane[x * 4 + static_cast<size_t>(i)] = static_cast<uint8_t>(bits >> (8 * i));
+    // Every chunk is laid out and compressed on its own, so they are made in parallel (CODEC_THREADS:
+    // absent or 0 picks the count, 1 keeps it on the caller's thread) and written in order: the file
+    // is the same either way.
+    std::vector<std::vector<uint8_t>> blocks(chunks);
+    std::atomic<size_t> next_chunk {0};
+    std::atomic<bool> failed {false};
+    const auto work = [&] {
+      std::vector<float> row(width * 4);
+      std::vector<uint8_t> raw, tmp, payload;
+      while (true) {
+        const size_t chunk = next_chunk.fetch_add(1);
+        if (chunk >= chunks || failed.load()) return;
+        const uint32_t y0 = static_cast<uint32_t>(chunk) * static_cast<uint32_t>(block_lines);
+        const uint32_t lines = std::min<uint32_t>(static_cast<uint32_t>(block_lines), height - y0);
+        raw.assign(static_cast<size_t>(lines) * bytes_per_line, 0);
+        for (uint32_t l = 0; l < lines; ++l) {
+          image::loadRow(pic, y0 + l, row.data());
+          uint8_t* line = raw.data() + static_cast<size_t>(l) * bytes_per_line;
+          for (size_t c = 0; c < channels.size(); ++c) {
+            uint8_t* plane = line + c * width * ps;
+            const int src = channels[c].second;
+            for (size_t x = 0; x < width; ++x) {
+              const float* p = &row[x * 4];
+              const float value = src == 4 ? image::luma709(p[0], p[1], p[2]) : p[src];
+              if (type_ == exr::HALF) {
+                const uint16_t h = image::floatToHalf(value);
+                plane[x * 2] = static_cast<uint8_t>(h);
+                plane[x * 2 + 1] = static_cast<uint8_t>(h >> 8);
+              } else {
+                uint32_t bits;
+                std::memcpy(&bits, &value, 4);
+                for (int i = 0; i < 4; ++i) plane[x * 4 + static_cast<size_t>(i)] = static_cast<uint8_t>(bits >> (8 * i));
+              }
             }
           }
         }
-      }
-      const std::vector<uint8_t>* data = &raw;
-      if (compression_ != exr::NONE) {
-        tmp.resize(raw.size());
-        exr::interleaveAndPredict(raw.data(), raw.size(), tmp.data());
-        if (compression_ == exr::RLE) {
-          payload = exr::rleEncode(tmp.data(), tmp.size());
-        } else {
-          uLongf length = compressBound(static_cast<uLong>(tmp.size()));
-          payload.resize(length);
-          if (compress2(payload.data(), &length, tmp.data(), static_cast<uLong>(tmp.size()), Z_DEFAULT_COMPRESSION) != Z_OK) {
-            return Err(OM_CODEC_ENCODE_FAILED);
+        const std::vector<uint8_t>* data = &raw;
+        if (compression_ != exr::NONE) {
+          tmp.resize(raw.size());
+          exr::interleaveAndPredict(raw.data(), raw.size(), tmp.data());
+          if (compression_ == exr::RLE) {
+            payload = exr::rleEncode(tmp.data(), tmp.size());
+          } else {
+            uLongf length = compressBound(static_cast<uLong>(tmp.size()));
+            payload.resize(length);
+            if (compress2(payload.data(), &length, tmp.data(), static_cast<uLong>(tmp.size()), Z_DEFAULT_COMPRESSION) != Z_OK) {
+              failed.store(true);
+              return;
+            }
+            payload.resize(length);
           }
-          payload.resize(length);
+          // Readers recognise a raw block by its size: one compression did not shrink stays raw.
+          if (payload.size() < raw.size()) data = &payload;
         }
-        // Readers recognise a raw block by its size: one compression did not shrink stays raw.
-        if (payload.size() < raw.size()) data = &payload;
+        std::vector<uint8_t>& block = blocks[chunk];
+        block.resize(8 + data->size());
+        for (int i = 0; i < 4; ++i) block[static_cast<size_t>(i)] = static_cast<uint8_t>(y0 >> (8 * i));
+        const auto size = static_cast<uint32_t>(data->size());
+        for (int i = 0; i < 4; ++i) block[4 + static_cast<size_t>(i)] = static_cast<uint8_t>(size >> (8 * i));
+        std::memcpy(block.data() + 8, data->data(), data->size());
       }
+    };
+    size_t workers = threads_ > 0 ? static_cast<size_t>(threads_) : std::max<size_t>(1, std::thread::hardware_concurrency());
+    // A thread is worth its start for a few chunks of real work (about 64 K pixels each).
+    workers = std::min(workers, std::max<size_t>(1, (width * height) / (64 * 1024)));
+    workers = std::min(workers, chunks);
+    if (workers <= 1) {
+      work();
+    } else {
+      std::vector<std::thread> pool;
+      pool.reserve(workers - 1);
+      try {
+        for (size_t i = 1; i < workers; ++i) pool.emplace_back(work);
+      } catch (...) {
+        // (no thread to be had: the ones there and this one do it)
+      }
+      work();
+      for (std::thread& t : pool) t.join();
+    }
+    if (failed.load()) return Err(OM_CODEC_ENCODE_FAILED);
+    size_t total = out.size();
+    for (const auto& block : blocks) total += block.size();
+    out.reserve(total);
+    for (size_t chunk = 0; chunk < chunks; ++chunk) {
       patchU64(out, table_at + 8 * chunk, out.size());
-      putI32(out, static_cast<int32_t>(y0));
-      putI32(out, static_cast<int32_t>(data->size()));
-      out.insert(out.end(), data->begin(), data->end());
+      out.insert(out.end(), blocks[chunk].begin(), blocks[chunk].end());
+      std::vector<uint8_t>().swap(blocks[chunk]);
     }
 
     Packet packet;

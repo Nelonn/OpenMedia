@@ -734,6 +734,38 @@ void testDetectionAndDamage() {
   }
 }
 
+// Chunks compressed on several threads (CODEC_THREADS absent / 0 / 8) give the file one thread
+// (CODEC_THREADS 1) gives, byte for byte, for every compression; and it reads back.
+void testParallelChunks() {
+  const Image img = testImage(1031, 517);  // large enough to be split, odd sizes (a partial last block)
+  const Picture pic = toPicture(img);
+  for (int compression : {0, 1, 2, 3}) {
+    Dictionary one;
+    one.setInt32(EXR_ENC_COMPRESSION, compression);
+    one.setInt32(CODEC_THREADS, 1);
+    const auto serial = encode(pic, one);
+    check(!serial.empty(), "parallel chunks: one thread encodes (compression " + std::to_string(compression) + ")");
+    for (int threads : {-1, 0, 3, 8}) {
+      Dictionary many;
+      many.setInt32(EXR_ENC_COMPRESSION, compression);
+      if (threads >= 0) many.setInt32(CODEC_THREADS, threads);
+      const auto parallel = encode(pic, many);
+      check(parallel == serial, "parallel chunks: " + std::to_string(threads) + " threads give the same file (compression " +
+                                    std::to_string(compression) + ")");
+    }
+    const Decoded d = decode(serial);
+    bool same = d.ok && d.picture.width == img.w && d.picture.height == img.h;
+    for (uint32_t y = 0; same && y < img.h; y += 37) {
+      for (uint32_t x = 0; same && x < img.w; x += 41) {
+        float px[4];
+        pixel(d.picture, x, y, px);
+        for (int c = 0; c < 4; ++c) same &= close(px[c], img.at(x, y)[c], 2e-3f);
+      }
+    }
+    check(same, "parallel chunks: the file reads back (compression " + std::to_string(compression) + ")");
+  }
+}
+
 } // namespace
 
 // Damaged files are expected here: their warnings are not shown.
@@ -757,6 +789,7 @@ int main(int, char**) {
   testReferenceFiles();
   testTiled();
   testDetectionAndDamage();
+  testParallelChunks();
   if (failures == 0) std::printf("exr_codec: all passed\n");
   return failures == 0 ? 0 : 1;
 }
