@@ -4,6 +4,7 @@
 #include <mkvparser/mkvreader.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <bit>
 #include <annexb.hpp>
 #include <cstdlib>
@@ -37,6 +38,20 @@
 #include <vector>
 
 namespace openmedia {
+
+// A frame rate read as a double (from FrameRate or 1e9 / DefaultDuration, whose whole nanoseconds
+// round it): the common rate it is within 0.05 % of, else thousandths of a frame a second.
+static auto matroskaFrameRate(double fps) -> Rational {
+  static constexpr std::array<Rational, 22> COMMON {{
+      {24000, 1001}, {24, 1}, {25, 1}, {30000, 1001}, {30, 1}, {48000, 1001}, {48, 1}, {50, 1},
+      {60000, 1001}, {60, 1}, {72, 1}, {90, 1}, {96, 1}, {100, 1}, {120000, 1001}, {120, 1},
+      {144, 1}, {165, 1}, {180, 1}, {240000, 1001}, {240, 1}, {15, 1}}};
+  for (const Rational& r : COMMON) {
+    const double v = static_cast<double>(r.num) / static_cast<double>(r.den);
+    if (std::abs(fps - v) <= v * 0.0005) return r;
+  }
+  return Rational {static_cast<int32_t>(fps * 1000.0 + 0.5), 1000};
+}
 
 static constexpr uint64_t MKV_TRACK_ENTRY = 0xAE;
 static constexpr uint64_t MKV_FLAG_DEFAULT = 0x88;
@@ -1032,10 +1047,12 @@ private:
         track.format.video.width = static_cast<uint32_t>(vt->GetWidth());
         track.format.video.height = static_cast<uint32_t>(vt->GetHeight());
 
-        const double fps = vt->GetFrameRate();
-        track.format.video.framerate = fps > 0
-                                           ? Rational {static_cast<int32_t>(fps * 1000.0 + 0.5), 1000}
-                                           : Rational {0, 1};
+        // The rate: FrameRate (deprecated, rarely written), else the track's DefaultDuration (the
+        // nanoseconds of one frame, which ffmpeg, OBS and mkvmerge write), snapped to the rate it
+        // stands for (16666666 ns is 60/1, 16683350 ns 60000/1001).
+        double fps = vt->GetFrameRate();
+        if (!(fps > 0) && t->GetDefaultDuration() > 0) fps = 1e9 / static_cast<double>(t->GetDefaultDuration());
+        track.format.video.framerate = fps > 0 ? matroskaFrameRate(fps) : Rational {0, 1};
 
         size_t cp_size = 0;
         const unsigned char* cp = t->GetCodecPrivate(cp_size);
