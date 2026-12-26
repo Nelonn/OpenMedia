@@ -49,6 +49,14 @@ add_test(NAME vaapi_encode_dmabuf
 # Needs VA-API H.264 encoding, H.265 decoding and DMA-BUF export.
 set_tests_properties(vaapi_encode_dmabuf PROPERTIES SKIP_RETURN_CODE 77)
 
+# ffmpeg_decoder_threads: the FFmpeg H.265 decoder with codec threads (frame, slice) gives every
+# picture of one thread, in order.
+add_executable(ffmpeg_decoder_threads ffmpeg_decoder_threads.cpp)
+target_link_libraries(ffmpeg_decoder_threads PRIVATE OpenMedia::OpenMedia)
+add_test(NAME ffmpeg_decoder_threads
+         COMMAND ffmpeg_decoder_threads ${CMAKE_CURRENT_SOURCE_DIR}/data/h265_320x184_scroll.mkv)
+set_tests_properties(ffmpeg_decoder_threads PROPERTIES SKIP_RETURN_CODE 77)
+
 if (OPENMEDIA_NVIDIA)
     add_executable(nvidia_quiet_failure nvidia_quiet_failure.cpp)
     target_link_libraries(nvidia_quiet_failure PRIVATE OpenMedia::OpenMedia)

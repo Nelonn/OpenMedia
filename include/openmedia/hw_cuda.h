@@ -48,6 +48,31 @@ void HWCudaContext_copyPlanesToHost(OMCudaContext* context,
                                     uint32_t width, uint32_t height,
                                     void* const dst[3], const uint32_t dst_pitch[3]);
 
+// Memory another API on the same GPU exported (Vulkan: VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+// or _OPAQUE_WIN32_BIT, a dedicated allocation of `size` bytes, the whole allocation), imported
+// into CUDA and mapped as one linear buffer. Pictures in it reach NVENC without a copy
+// (CudaExternalPicture). The caller makes sure the other API has finished writing (a fence it waited
+// for) before an encoder reads it.
+typedef struct OMCudaExternalMemory OMCudaExternalMemory;
+
+typedef enum OMCudaHandleType {
+  OM_CUDA_HANDLE_OPAQUE_FD = 1,    // a POSIX file descriptor: CUDA owns it once the import worked
+  OM_CUDA_HANDLE_OPAQUE_WIN32 = 2, // a Win32 NT handle: stays the caller's (CUDA keeps a reference)
+} OMCudaHandleType;
+
+// Null when CUDA (or its external memory API) is not there or refuses the memory; the reason is
+// logged. `dedicated`: the memory is a dedicated allocation (Vulkan's VkMemoryDedicatedAllocateInfo).
+OPENMEDIA_ABI
+OMCudaExternalMemory* HWCudaContext_importMemory(OMCudaContext* context, OMCudaHandleType type, int fd, void* win32_handle,
+                                                 uint64_t size, int dedicated);
+
+// The device pointer of the whole allocation (0 when it could not be mapped).
+OPENMEDIA_ABI
+uint64_t HWCudaExternalMemory_devicePointer(OMCudaExternalMemory* memory);
+
+OPENMEDIA_ABI
+void HWCudaExternalMemory_delete(OMCudaExternalMemory* memory);
+
 #if defined(__cplusplus)
 } // extern "C"
 #endif
@@ -70,6 +95,27 @@ public:
 
   virtual auto getOMPicture() -> OMCudaPicture* = 0;
 };
+
+// A picture in imported external memory (HWCudaContext_importMemory): `data` = the memory's device
+// pointer + the picture's offset, planes as NVENC takes a CUDA picture (the chroma rows right after
+// `height` luma rows, `pitch` apart). It keeps the import alive while an encoder holds it.
+class OPENMEDIA_ABI CudaExternalPicture final : public CudaHardwarePicture {
+public:
+  std::shared_ptr<OMCudaExternalMemory> memory;
+  std::shared_ptr<const void> keep;  // anything else that must live while an encoder reads it
+  OMCudaPicture om = {};
+
+  auto getOMPicture() -> OMCudaPicture* override {
+    om.data = data;
+    om.pitch = pitch;
+    return &om;
+  }
+};
+
+// The deleter of a shared import.
+inline auto shareCudaExternalMemory(OMCudaExternalMemory* memory) -> std::shared_ptr<OMCudaExternalMemory> {
+  return std::shared_ptr<OMCudaExternalMemory>(memory, [](OMCudaExternalMemory* m) { HWCudaExternalMemory_delete(m); });
+}
 
 } // namespace openmedia
 #endif

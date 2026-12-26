@@ -6,6 +6,7 @@
 #include <string_view>
 #include <memory>
 #include <openmedia/codec_api.hpp>
+#include <openmedia/codec_extra.hpp>
 #include <openmedia/codec_registry.hpp>
 #include <vector>
 #include <format>
@@ -163,6 +164,20 @@ public:
           memcpy(codec_ctx_->extradata, options.extradata.data(), options.extradata.size());
           memset(codec_ctx_->extradata + options.extradata.size(), 0, AV_INPUT_BUFFER_PADDING_SIZE);
         }
+      }
+
+      // Decoding threads (CODEC_THREADS: absent = FFmpeg's default of one thread, 0 = as many as
+      // FFmpeg picks for this machine, n = n). Frame threads decode n pictures at once and hand
+      // them out in order, n - 1 packets later; CODEC_DEC_LOW_DELAY keeps to slice threads (no
+      // delay, parallel only where the stream has slices). Either way the pictures are the same
+      // as with one thread: FFmpeg's threading is exact.
+      if (options.extra.contains(CODEC_THREADS) &&
+          (codec->capabilities & (AV_CODEC_CAP_FRAME_THREADS | AV_CODEC_CAP_SLICE_THREADS)) != 0) {
+        const int threads = std::max(0, options.extra.getInt32(CODEC_THREADS, 1));
+        codec_ctx_->thread_count = threads;
+        codec_ctx_->thread_type = options.extra.getBool(CODEC_DEC_LOW_DELAY, false)
+                                      ? FF_THREAD_SLICE
+                                      : FF_THREAD_FRAME | FF_THREAD_SLICE;
       }
 
       const int ret = codec_loader.avcodec_open2(codec_ctx_.get(), codec, nullptr);
@@ -787,6 +802,12 @@ static auto collectFFmpegCodecs(LibAVCodec& loader) -> DynamicFFmpegDescriptors 
     // av_codec_iterate yields each implementation ("vvc", "libvvenc"), so a descriptor opens
     // exactly its own AVCodec rather than the id's default.
     if (is_decoder) {
+      // Decoders FFmpeg runs on several threads take CODEC_THREADS / CODEC_DEC_LOW_DELAY.
+      if ((codec->capabilities & (AV_CODEC_CAP_FRAME_THREADS | AV_CODEC_CAP_SLICE_THREADS)) != 0 &&
+          std::find(desc->options.begin(), desc->options.end(), CODEC_THREADS) == desc->options.end()) {
+        desc->options.push_back(CODEC_THREADS);
+        desc->options.push_back(CODEC_DEC_LOW_DELAY);
+      }
       desc->decoder_factory = [codec] {
         return std::make_unique<FFmpegDecoder>(codec);
       };

@@ -142,3 +142,76 @@ void HWCudaContext_copyPlanesToHost(OMCudaContext* context,
   }
   cu->cuStreamSynchronize(context->cu_stream);
 }
+
+// ---- External memory (zero-copy input from Vulkan) ------------------------------------------------
+
+struct OMCudaExternalMemory {
+  OMCudaContext* context = nullptr;
+  CUexternalMemory memory = nullptr;
+  CUdeviceptr pointer = 0;
+
+  ~OMCudaExternalMemory() {
+    auto* cu = NVLoader::getInstance().cuda();
+    if (!cu || !context) return;
+    CUcontext popped = nullptr;
+    cu->cuCtxPushCurrent(context->cu_context);
+    if (pointer) cu->cuMemFree(pointer);  // a mapped buffer goes before its memory
+    if (memory && cu->cuDestroyExternalMemory) cu->cuDestroyExternalMemory(memory);
+    cu->cuCtxPopCurrent(&popped);
+  }
+};
+
+OMCudaExternalMemory* HWCudaContext_importMemory(OMCudaContext* context, OMCudaHandleType type, int fd, void* win32_handle,
+                                                 uint64_t size, int dedicated) {
+  if (!context || size == 0) return nullptr;
+  auto* cu = NVLoader::getInstance().cuda();
+  if (!cu || !cu->cuImportExternalMemory || !cu->cuExternalMemoryGetMappedBuffer || !cu->cuDestroyExternalMemory) {
+    openmedia::log(OM_CATEGORY_HARDWARE, OM_LEVEL_WARNING, "CUDA: this driver has no external memory API");
+    return nullptr;
+  }
+  CUDA_EXTERNAL_MEMORY_HANDLE_DESC desc = {};
+  if (type == OM_CUDA_HANDLE_OPAQUE_FD) {
+    if (fd < 0) return nullptr;
+    desc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
+    desc.handle.fd = fd;
+  } else if (type == OM_CUDA_HANDLE_OPAQUE_WIN32) {
+    if (!win32_handle) return nullptr;
+    desc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32;
+    desc.handle.win32.handle = win32_handle;
+  } else {
+    return nullptr;
+  }
+  desc.size = size;
+  desc.flags = dedicated ? 0x1u : 0u;  // CUDA_EXTERNAL_MEMORY_DEDICATED
+
+  auto* out = new (std::nothrow) OMCudaExternalMemory();
+  if (!out) return nullptr;
+  out->context = context;
+  CUcontext popped = nullptr;
+  cu->cuCtxPushCurrent(context->cu_context);
+  CUresult res = cu->cuImportExternalMemory(&out->memory, &desc);
+  if (res == CUDA_SUCCESS) {
+    CUDA_EXTERNAL_MEMORY_BUFFER_DESC buffer = {};
+    buffer.offset = 0;
+    buffer.size = size;
+    res = cu->cuExternalMemoryGetMappedBuffer(&out->pointer, out->memory, &buffer);
+    if (res != CUDA_SUCCESS) out->pointer = 0;
+  } else {
+    out->memory = nullptr;
+  }
+  cu->cuCtxPopCurrent(&popped);
+  if (res != CUDA_SUCCESS) {
+    openmedia::log(OM_CATEGORY_HARDWARE, OM_LEVEL_WARNING, "CUDA: importing external memory failed with error {}", (int) res);
+    delete out;  // (an fd stays the caller's when the import failed)
+    return nullptr;
+  }
+  return out;
+}
+
+uint64_t HWCudaExternalMemory_devicePointer(OMCudaExternalMemory* memory) {
+  return memory ? static_cast<uint64_t>(memory->pointer) : 0;
+}
+
+void HWCudaExternalMemory_delete(OMCudaExternalMemory* memory) {
+  delete memory;
+}
