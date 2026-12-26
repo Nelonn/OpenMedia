@@ -465,7 +465,7 @@ if (OPENMEDIA_GIF)
 endif ()
 
 if (OPENMEDIA_PNG)
-    target_link_libraries(OpenMedia PRIVATE PNG::png)
+    target_link_libraries(OpenMedia PRIVATE PNG::png ZLIB::ZLIB)  # zlib: the chunked IDAT writer
     target_sources(OpenMedia PRIVATE src/image/png_common.hpp)
     target_sources(OpenMedia PRIVATE src/image/png_demuxer.cpp)
     target_sources(OpenMedia PRIVATE src/image/png_muxer.cpp)

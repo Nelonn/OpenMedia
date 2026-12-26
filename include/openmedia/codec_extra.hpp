@@ -345,5 +345,10 @@ constexpr Key PNG_ENC_STRIP_ALPHA = "png.strip_alpha";
 // bool - Describe colour with cICP/mDCV/cLLI when the picture carries something
 // sRGB cannot express, such as PQ, HLG, BT.2020 or DCI-P3 (default true)
 constexpr Key PNG_ENC_COLOR_CHUNKS = "png.color_chunks";
+// bool - Filter and deflate the image data in bands of rows, in parallel (CODEC_THREADS: absent
+// or 0 automatic, 1 the caller's thread), each band an IDAT chunk of its own (default true). The
+// same pixels as libpng's single stream (false), in a file a little larger; the file does not
+// depend on the thread count. Interlaced and small pictures are written by libpng either way.
+constexpr Key PNG_ENC_CHUNKED = "png.chunked";
 
 } // namespace openmedia

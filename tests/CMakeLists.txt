@@ -19,6 +19,10 @@ add_executable(image_decoders image_decoders.cpp)
 target_link_libraries(image_decoders PRIVATE OpenMedia::OpenMedia)
 add_test(NAME image_decoders COMMAND image_decoders ${CMAKE_CURRENT_SOURCE_DIR}/data)
 
+add_executable(png_chunked png_chunked.cpp)
+target_link_libraries(png_chunked PRIVATE OpenMedia::OpenMedia)
+add_test(NAME png_chunked COMMAND png_chunked)
+
 add_executable(bmff_muxer bmff_muxer.cpp)
 target_link_libraries(bmff_muxer PRIVATE OpenMedia::OpenMedia)
 add_test(NAME bmff_muxer COMMAND bmff_muxer ${CMAKE_CURRENT_SOURCE_DIR}/data)
@@ -37,6 +41,13 @@ add_test(NAME vaapi_export_surface
          COMMAND vaapi_export_surface ${CMAKE_CURRENT_SOURCE_DIR}/data/h265_320x184_scroll.mkv)
 # Needs a VA-API device with H.265 decoding and DMA-BUF export.
 set_tests_properties(vaapi_export_surface PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(vaapi_encode_dmabuf vaapi_encode_dmabuf.cpp)
+target_link_libraries(vaapi_encode_dmabuf PRIVATE OpenMedia::OpenMedia)
+add_test(NAME vaapi_encode_dmabuf
+         COMMAND vaapi_encode_dmabuf ${CMAKE_CURRENT_SOURCE_DIR}/data/h265_320x184_scroll.mkv)
+# Needs VA-API H.264 encoding, H.265 decoding and DMA-BUF export.
+set_tests_properties(vaapi_encode_dmabuf PROPERTIES SKIP_RETURN_CODE 77)
 
 if (OPENMEDIA_NVIDIA)
     add_executable(nvidia_quiet_failure nvidia_quiet_failure.cpp)

@@ -233,6 +233,12 @@ struct OPENMEDIA_ABI EncodingInfo {
   std::vector<uint8_t> extradata;
   OMMasteringDisplayMetadata mastering_display;
   OMContentLightLevel content_light_level;
+  // Video: the size the encoder codes, its pictures padded to the codec's block alignment (0:
+  // not said). A producer of hardware pictures (DrmPrimePicture) that pads its buffers to this,
+  // repeating the last column and row as the encoder does for pictures in memory, and says so in
+  // buffer_width / buffer_height, gets the same bitstream as from the same picture in memory.
+  uint32_t coded_width = 0;
+  uint32_t coded_height = 0;
 };
 
 class OPENMEDIA_ABI Encoder {

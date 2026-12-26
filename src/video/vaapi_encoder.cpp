@@ -1104,6 +1104,8 @@ public:
     info.extradata = extradata_;
     info.mastering_display = mastering_display_;
     info.content_light_level = content_light_level_;
+    info.coded_width = surface_width_;
+    info.coded_height = surface_height_;
     return info;
   }
 
