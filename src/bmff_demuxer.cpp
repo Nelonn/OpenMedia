@@ -713,6 +713,10 @@ struct BMFFTrack {
   std::vector<uint8_t> protected_entries;
 
   std::vector<uint32_t> sample_sizes;
+  // The constant-size form of `stsz`, which leaves `sample_sizes` empty: hours of PCM are
+  // hundreds of millions of samples, all of one size.
+  uint32_t constant_sample_size = 0;
+  uint32_t constant_sample_count = 0;
   std::vector<int64_t> chunk_offsets;
   std::vector<uint32_t> sync_samples;
   // Runs of samples in a 'rap ' / 'sync' sample group: {first (1-based), count}.
@@ -727,6 +731,13 @@ struct BMFFTrack {
 
   // Only means the samples take the crypto path: a clear lead or 'seig' override decides per sample.
   auto hasCrypto() const -> bool { return !crypto.keys.empty(); }
+
+  auto sampleCount() const -> size_t {
+    return constant_sample_count > 0 ? constant_sample_count : sample_sizes.size();
+  }
+  auto sampleSize(size_t i) const -> uint32_t {
+    return constant_sample_count > 0 ? constant_sample_size : sample_sizes[i];
+  }
 
   // Nothing said leaves the `tenc` default: a file of only protected samples need not repeat itself.
   auto entryIsProtected(uint32_t description_index) const -> bool {
@@ -1374,7 +1385,9 @@ inline void parseStsz(std::span<const uint8_t> body, BMFFTrack& track,
 
   const auto max_samples = static_cast<uint32_t>(
       std::min<size_t>(raw_count, stream_size / global_size));
-  track.sample_sizes.assign(max_samples, global_size);
+  track.sample_sizes.clear();
+  track.constant_sample_size = global_size;
+  track.constant_sample_count = max_samples;
 }
 
 inline void parseStz2(std::span<const uint8_t> body, BMFFTrack& track) {
@@ -1839,6 +1852,17 @@ struct RleIterator {
     settle();
   }
 
+  // How many of the next values are the same entry's; 0 past the end of the table.
+  auto run() const -> uint32_t { return idx < table.size() ? remaining : 0; }
+
+  // As `count` calls of next(), for a `count` of at most run().
+  void skip(uint32_t count) {
+    if (count == 0 || idx >= table.size()) return;
+    remaining -= count;
+    if (remaining == 0) ++idx;
+    settle();
+  }
+
   auto next() -> decltype(value_fn(table[0])) {
     using T = decltype(value_fn(table[0]));
     if (idx >= table.size()) return T {};
@@ -1870,8 +1894,36 @@ inline auto sampleFitsInStream(int64_t offset, uint32_t size, size_t stream_size
   return offset >= 0 && static_cast<uint64_t>(offset) + size <= stream_size;
 }
 
+// Linear PCM, where a "sample" is one audio frame of a few bytes and any run of them decodes alike.
+inline auto isLinearPcm(OMCodecId codec) -> bool {
+  switch (codec) {
+    case OM_CODEC_PCM_U8:
+    case OM_CODEC_PCM_S16LE:
+    case OM_CODEC_PCM_S16BE:
+    case OM_CODEC_PCM_S24LE:
+    case OM_CODEC_PCM_S24BE:
+    case OM_CODEC_PCM_S32LE:
+    case OM_CODEC_PCM_S32BE:
+    case OM_CODEC_PCM_F32LE:
+    case OM_CODEC_PCM_F64LE: return true;
+    default: return false;
+  }
+}
+
+// The most PCM frames one table entry, and so one packet, holds: about an AAC frame's worth, so
+// sound still interleaves with the picture and a seek lands close.
+constexpr uint32_t PCM_FRAMES_PER_PACKET = 1024;
+
+// Whether a track's samples go out in runs instead of one by one. A table entry per PCM frame
+// took 48 bytes for each: a three hour recording with three sound tracks needed 79 GB to open.
+inline auto packsPcmSamples(const BMFFTrack& track) -> bool {
+  return isLinearPcm(track.track.format.codec_id) && !track.hasCrypto() &&
+         track.constant_sample_count > 0 && track.ctts_entries.empty() &&
+         track.sync_samples.empty();
+}
+
 inline void buildSampleTable(BMFFTrack& track, size_t stream_size) {
-  if (track.sample_sizes.empty() ||
+  if (track.sampleCount() == 0 ||
       track.chunk_offsets.empty() ||
       track.stsc_entries.empty() ||
       track.stts_entries.empty()) return;
@@ -1897,9 +1949,51 @@ inline void buildSampleTable(BMFFTrack& track, size_t stream_size) {
   }
 
   track.samples.clear();
-  track.samples.reserve(track.sample_sizes.size());
+  const size_t sample_count = track.sampleCount();
 
-  std::vector<bool> is_rap(track.sample_sizes.size());
+  if (packsPcmSamples(track)) {
+    auto durations = detail::RleIterator(track.stts_entries,
+                                         [](const STTSEntry& e) { return e.sample_delta; });
+    const uint32_t size = track.constant_sample_size;
+    // Keeps a run's byte size and duration within their 32 bits, whatever the file claims.
+    const uint32_t max_run = std::max<uint32_t>(1, std::min(PCM_FRAMES_PER_PACKET, UINT32_MAX / size));
+    size_t left = sample_count;
+    int64_t dts = -track.start_dts;
+    track.samples.reserve(std::min(sample_count, sample_count / max_run + num_chunks));
+
+    for (size_t ci = 0; ci < num_chunks && left > 0; ++ci) {
+      int64_t offset = track.chunk_offsets[ci];
+      uint32_t in_chunk = static_cast<uint32_t>(std::min<size_t>(samples_per_chunk_table[ci], left));
+      left -= in_chunk;
+      while (in_chunk > 0) {
+        uint32_t run = std::min(in_chunk, max_run);
+        uint32_t delta = 0; // past the end of `stts`, as RleIterator::next() has it
+        if (const uint32_t same = durations.run(); same > 0) {
+          run = std::min(run, same);
+          delta = track.stts_entries[durations.idx].sample_delta;
+          if (delta > 0) run = std::min(run, std::max<uint32_t>(1, UINT32_MAX / delta));
+          durations.skip(run);
+        }
+        // A file cut short keeps the whole frames it still has.
+        uint32_t kept = 0;
+        if (offset >= 0 && static_cast<uint64_t>(offset) < stream_size) {
+          kept = static_cast<uint32_t>(
+              std::min<uint64_t>(run, (stream_size - static_cast<uint64_t>(offset)) / size));
+        }
+        if (kept > 0) {
+          track.samples.push_back({offset, kept * size, dts, dts, kept * delta, 0, true, -1});
+        }
+        offset += static_cast<int64_t>(run) * size;
+        dts += static_cast<int64_t>(run) * delta;
+        in_chunk -= run;
+      }
+    }
+    return;
+  }
+
+  track.samples.reserve(sample_count);
+
+  std::vector<bool> is_rap(sample_count);
   for (const auto& [first, count] : track.rap_ranges) {
     const uint64_t end = std::min<uint64_t>(first - 1 + count, is_rap.size());
     for (uint64_t i = first - 1; i < end; ++i) is_rap[i] = true;
@@ -1924,7 +2018,7 @@ inline void buildSampleTable(BMFFTrack& track, size_t stream_size) {
     int64_t offset = track.chunk_offsets[ci];
 
     for (uint32_t s = 0;
-         s < samples_in_chunk && sample_idx < track.sample_sizes.size();
+         s < samples_in_chunk && sample_idx < sample_count;
          ++s) {
       const uint32_t duration = stts_iter.next();
       const int32_t cts_offset = has_ctts ? ctts_iter.next() : 0;
@@ -1938,7 +2032,7 @@ inline void buildSampleTable(BMFFTrack& track, size_t stream_size) {
                                              track.sync_samples.end(),
                                              sample_number) ||
                           is_rap[sample_idx];
-      const uint32_t sz = track.sample_sizes[sample_idx];
+      const uint32_t sz = track.sampleSize(sample_idx);
       if (sampleFitsInStream(offset, sz, stream_size)) {
         track.samples.push_back({offset, sz, pts, dts, duration, 0, is_key,
                                  crypto ? static_cast<int32_t>(sample_idx) : -1});
@@ -3089,6 +3183,11 @@ private:
       current_fragment_->first_sample = track->samples.size();
     }
     const bool crypto = track->hasCrypto();
+    // PCM frames join the entry before them, as buildSampleTable() packs a whole file's. Only
+    // within this `trun`: what came before may have been handed out already.
+    const bool pack = !crypto && isLinearPcm(track->track.format.codec_id);
+    const size_t run_begin = track->samples.size();
+    uint32_t packed = 0; // frames in the last entry
 
     // Bounded by the box body, so a corrupt count cannot push millions of empty samples.
     const size_t stream_size = sampleBound();
@@ -3121,7 +3220,17 @@ private:
       const auto number = static_cast<int32_t>(current_fragment_->sample_count);
       ++current_fragment_->sample_count;
 
-      if (sampleFitsInStream(sample_offset, size, stream_size)) {
+      const bool fits = sampleFitsInStream(sample_offset, size, stream_size);
+      Sample* last = pack && track->samples.size() > run_begin ? &track->samples.back() : nullptr;
+      if (fits && last != nullptr && packed < PCM_FRAMES_PER_PACKET && cts_offset == 0 && last->pts == last->dts &&
+          last->offset + static_cast<int64_t>(last->size) == sample_offset &&
+          last->dts + static_cast<int64_t>(last->duration) == current_dts &&
+          size <= UINT32_MAX - last->size && duration <= UINT32_MAX - last->duration) {
+        last->size += size;
+        last->duration += duration;
+        ++packed;
+      } else if (fits) {
+        packed = 1;
         track->samples.push_back({
             sample_offset,
             size,
