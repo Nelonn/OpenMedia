@@ -792,6 +792,9 @@ private:
 
   void release() {
     if (encoder_) {
+      // Dropped with pictures still inside (a cancelled or failed export): NVENC may be reading
+      // their inputs and writing their bitstreams, so they are finished before either is freed.
+      if (initialized_ && !pending_.empty()) (void) NVEnc::finish();
       for (auto& slot : slots_) {
         releaseInput(slot);
         if (slot.input_buffer) nvenc_.nvEncDestroyInputBuffer(encoder_, slot.input_buffer);
