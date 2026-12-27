@@ -220,6 +220,7 @@ class OpusEncoder final : public Encoder {
   int application_ = OPUS_APPLICATION_AUDIO;
   AudioFormat input_format_;
   std::vector<uint8_t> extradata_;
+  uint32_t encoder_delay_ = 0;
 
   using EncodeFn = fn_ptr<int(void*, const float*, int, uint8_t*, opus_int32)>;
   using CtlFn = fn_ptr<int(void*, int, ...)>;
@@ -378,14 +379,17 @@ public:
 
     int lookahead = 0;
     ctl_fn_(raw_ptr_, OPUS_GET_LOOKAHEAD(&lookahead));
+    encoder_delay_ = static_cast<uint32_t>(std::max(lookahead, 0));
 
     size_t head_size = 19 + (mapping_family > 0 ? 2 + channels_ : 0);
     extradata_.resize(head_size);
     memcpy(extradata_.data(), "OpusHead", 8);
     extradata_[8] = 1;
     extradata_[9] = static_cast<uint8_t>(channels_);
-    extradata_[10] = 0;
-    extradata_[11] = 0;
+    // Pre-skip, at 48 kHz whatever the input's rate.
+    const uint32_t pre_skip = sample_rate_ > 0 ? static_cast<uint32_t>(static_cast<uint64_t>(encoder_delay_) * 48000 / static_cast<uint32_t>(sample_rate_)) : 0;
+    extradata_[10] = static_cast<uint8_t>(pre_skip & 0xFF);
+    extradata_[11] = static_cast<uint8_t>((pre_skip >> 8) & 0xFF);
     extradata_[12] = 48000 & 0xFF;
     extradata_[13] = (48000 >> 8) & 0xFF;
     extradata_[14] = (48000 >> 16) & 0xFF;
@@ -405,6 +409,7 @@ public:
   auto getInfo() -> EncodingInfo override {
     EncodingInfo info;
     info.extradata = extradata_;
+    info.encoder_delay = encoder_delay_;
     return info;
   }
 

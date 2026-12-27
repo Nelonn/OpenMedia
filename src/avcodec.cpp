@@ -553,6 +553,9 @@ public:
     }
     info.mastering_display = configured_video_format_.mastering_display;
     info.content_light_level = configured_video_format_.content_light_level;
+    if (initialized_ && codec_ctx_ && codec_ctx_->codec_type == AVMEDIA_TYPE_AUDIO) {
+      info.encoder_delay = static_cast<uint32_t>(std::max(codec_ctx_->initial_padding, 0));
+    }
     return info;
   }
 

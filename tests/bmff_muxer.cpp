@@ -446,6 +446,15 @@ void pcm24(const FormatRegistry& formats) {
       for (const auto& bytes : payloads) want.insert(want.end(), bytes.begin(), bytes.end());
       for (const Packet& packet : media->packets) got.insert(got.end(), packet.bytes.begin(), packet.bytes.end());
       if (want != got) fail(name + ": samples changed");
+      // The file counts every PCM frame as a sample; they are read in runs, not a packet each.
+      if (media->packets.size() > payloads.size()) fail(name + ": read as " + std::to_string(media->packets.size()) + " packets");
+      int64_t at = 0;
+      for (const Packet& packet : media->packets) {
+        expectEqual(name + ": packet time", packet.pts, at);
+        expectEqual(name + ": packet duration", packet.duration, static_cast<int64_t>(packet.bytes.size() / 6));
+        at += packet.duration;
+      }
+      expectEqual(name + ": length", at, 4 * 256);
     }
   }
 }

@@ -239,6 +239,9 @@ struct OPENMEDIA_ABI EncodingInfo {
   // buffer_width / buffer_height, gets the same bitstream as from the same picture in memory.
   uint32_t coded_width = 0;
   uint32_t coded_height = 0;
+  // Audio: frames, at the input's rate, the decoder puts out ahead of the first one encoded. A
+  // muxer is told them as ENCODER_DELAY, else the sound plays that much late.
+  uint32_t encoder_delay = 0;
 };
 
 class OPENMEDIA_ABI Encoder {

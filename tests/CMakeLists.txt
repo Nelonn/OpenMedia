@@ -11,6 +11,10 @@ add_executable(audio_tags_gapless audio_tags_gapless.cpp)
 target_link_libraries(audio_tags_gapless PRIVATE OpenMedia::OpenMedia)
 add_test(NAME audio_tags_gapless COMMAND audio_tags_gapless ${CMAKE_CURRENT_SOURCE_DIR}/data)
 
+add_executable(audio_encoder_delay audio_encoder_delay.cpp)
+target_link_libraries(audio_encoder_delay PRIVATE OpenMedia::OpenMedia)
+add_test(NAME audio_encoder_delay COMMAND audio_encoder_delay)
+
 add_executable(flac_short_tail flac_short_tail.cpp)
 target_link_libraries(flac_short_tail PRIVATE OpenMedia::OpenMedia)
 add_test(NAME flac_short_tail COMMAND flac_short_tail ${CMAKE_CURRENT_SOURCE_DIR}/data)

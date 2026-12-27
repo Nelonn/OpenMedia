@@ -54,6 +54,7 @@ class FDKAACEncoder final : public Encoder {
   std::vector<int16_t> pending_samples_;
   std::vector<uint8_t> output_buffer_;
   int frame_length_ = 0;
+  uint32_t encoder_delay_ = 0;
 
 public:
   ~FDKAACEncoder() override {
@@ -133,6 +134,7 @@ public:
     }
 
     frame_length_ = info.frameLength;
+    encoder_delay_ = info.nDelay;
     extradata_.assign(info.confBuf, info.confBuf + info.confSize);
     output_buffer_.resize(std::max<int>(info.maxOutBufBytes, 8192));
     pending_samples_.clear();
@@ -146,6 +148,7 @@ public:
   auto getInfo() -> EncodingInfo override {
     EncodingInfo info = {};
     info.extradata = extradata_;
+    info.encoder_delay = encoder_delay_;
     return info;
   }
 
@@ -289,6 +292,11 @@ public:
     decoder_ = aacDecoder_Open(transport, 1);
     if (!decoder_) {
       return OM_CODEC_OPEN_FAILED;
+    }
+    // The level limiter, on by default, puts everything out its 15 ms attack late, which the time
+    // stamps know nothing of.
+    if (aacDecoder_SetParam(decoder_, AAC_PCM_LIMITER_ENABLE, 0) != AAC_DEC_OK) {
+      log(OM_CATEGORY_DECODER, OM_LEVEL_WARNING, "FDK AAC: Unable to turn the limiter off, the sound will be late");
     }
 
     if (options.format.profile != OM_PROFILE_NONE &&
