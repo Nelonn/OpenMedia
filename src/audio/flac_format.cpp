@@ -189,8 +189,9 @@ class FLACDemuxer final : public BaseDemuxer {
   static constexpr size_t MIN_HEADER_SIZE = 6;
   static constexpr size_t MAX_HEADER_SIZE = 16;
   static constexpr size_t RESIDUAL_LOOKAHEAD = 4096;
-  // Where bisecting stops paying off and a forward scan is cheaper.
-  static constexpr int64_t SEARCH_GRANULARITY = 64 * 1024;
+  // What a hard disk reads in less time than it takes to move its head: this near the target,
+  // reading on is cheaper than another probe.
+  static constexpr int64_t SCAN_DISTANCE = 512 * 1024;
 
   int64_t audio_data_offset_ = 0;
   int64_t current_sample_pos_ = 0;
@@ -428,10 +429,13 @@ public:
       narrowBySearch(target_sample, lo_pos, lo_sample, hi_pos, hi_sample);
     }
 
-    if (!input_->seek(lo_pos, Whence::BEG)) {
-      return OM_IO_SEEK_FAILED;
+    // The last probe usually is the one to go on from, and is still in the buffer.
+    if (avail() == 0 || read_origin_ != lo_pos) {
+      if (!input_->seek(lo_pos, Whence::BEG)) {
+        return OM_IO_SEEK_FAILED;
+      }
+      resetBuffer(lo_pos);
     }
-    resetBuffer(lo_pos);
     current_sample_pos_ = lo_sample;
 
     seekScanSync(target_sample);
@@ -844,21 +848,24 @@ private:
   }
 
   // Without a seek table the alternative is scanning every frame from the start, hundreds of
-  // megabytes on a long hi-res stream.
+  // megabytes on a long hi-res stream. Each probe may cost a move of the disk's head, so what
+  // counts is how few there are.
   void narrowBySearch(int64_t target_sample, int64_t& lo_pos, int64_t& lo_sample,
                       int64_t hi_pos, int64_t hi_sample) {
-    const int64_t granularity =
-        std::max<int64_t>(SEARCH_GRANULARITY, 4 * static_cast<int64_t>(stream_info_.max_framesize));
+    // Interpolation takes two or three probes. A stream that defeats it gets every other one
+    // bisected from here on, and so still converges in bounded steps.
+    constexpr int MAX_INTERPOLATED = 5;
+    const int64_t scan = std::max<int64_t>(SCAN_DISTANCE, 4 * static_cast<int64_t>(stream_info_.max_framesize));
 
-    for (int probe = 0; hi_pos - lo_pos > granularity; probe++) {
-      // Interpolation usually lands within a frame or two. Every other probe bisects, so a
-      // stream that defeats the estimate still converges in bounded steps.
+    for (int probe = 0; hi_pos - lo_pos > scan; probe++) {
       int64_t guess = lo_pos + (hi_pos - lo_pos) / 2;
-      if (probe % 2 == 0 && hi_sample > lo_sample && target_sample > lo_sample) {
-        const double ratio = static_cast<double>(target_sample - lo_sample) /
+      if (hi_sample > lo_sample) {
+        const double ratio = static_cast<double>(std::min(target_sample, hi_sample) - lo_sample) /
                              static_cast<double>(hi_sample - lo_sample);
-        guess = lo_pos + static_cast<int64_t>(static_cast<double>(hi_pos - lo_pos) * ratio);
-        guess = std::clamp(guess, lo_pos + 1, hi_pos - 1);
+        const auto distance = static_cast<int64_t>(static_cast<double>(hi_pos - lo_pos) * ratio);
+        if (distance <= scan) return;
+        // Short of the target on purpose: one can read on from there, but not back.
+        if (probe < MAX_INTERPOLATED || probe % 2 == 0) guess = lo_pos + distance - scan / 2;
       }
 
       if (!input_->seek(guess, Whence::BEG)) return;
