@@ -31,6 +31,16 @@ add_executable(bmff_muxer bmff_muxer.cpp)
 target_link_libraries(bmff_muxer PRIVATE OpenMedia::OpenMedia)
 add_test(NAME bmff_muxer COMMAND bmff_muxer ${CMAKE_CURRENT_SOURCE_DIR}/data)
 
+add_executable(bmff_malformed bmff_malformed.cpp)
+target_link_libraries(bmff_malformed PRIVATE OpenMedia::OpenMedia)
+add_test(NAME bmff_malformed COMMAND bmff_malformed)
+
+# The list is internal to the library, so its source goes in.
+add_executable(bmff_sample_list bmff_sample_list.cpp ${PROJECT_SOURCE_DIR}/src/bmff/sample_list.cpp)
+target_include_directories(bmff_sample_list PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_features(bmff_sample_list PRIVATE cxx_std_20)
+add_test(NAME bmff_sample_list COMMAND bmff_sample_list)
+
 add_executable(matroska_muxer matroska_muxer.cpp)
 target_link_libraries(matroska_muxer PRIVATE OpenMedia::OpenMedia)
 add_test(NAME matroska_muxer COMMAND matroska_muxer ${CMAKE_CURRENT_SOURCE_DIR}/data)

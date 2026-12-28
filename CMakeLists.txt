@@ -78,10 +78,24 @@ target_sources(OpenMedia PRIVATE
         src/bmff_demuxer.cpp
         src/bmff_fragment.hpp
         src/bmff_muxer.cpp
+        src/bmff/atoms.hpp
         src/bmff/box_writer.hpp
         src/bmff/codec_config.cpp
         src/bmff/codec_config.hpp
+        src/bmff/encryption.cpp
+        src/bmff/encryption.hpp
+        src/bmff/metadata.cpp
+        src/bmff/metadata.hpp
         src/bmff/muxer.hpp
+        src/bmff/sample_entry.cpp
+        src/bmff/sample_entry.hpp
+        src/bmff/sample_list.cpp
+        src/bmff/sample_list.hpp
+        src/bmff/sample_table.cpp
+        src/bmff/sample_table.hpp
+        src/bmff/track.hpp
+        src/bmff/track_boxes.cpp
+        src/bmff/track_boxes.hpp
         src/segment_reader.hpp
         src/buffer.cpp
         src/codec_defs.cpp
