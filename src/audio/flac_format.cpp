@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <audio/flac_scan.hpp>
 #include <bit>
 #include <cstring>
 #include <openmedia/format_api.hpp>
@@ -15,6 +16,10 @@
 #include <vector>
 
 namespace openmedia {
+
+using flac_scan::crc16;
+using flac_scan::findSync;
+using flac_scan::NO_SYNC;
 
 enum class FLACMetadataType : uint8_t {
   STREAMINFO = 0,
@@ -85,24 +90,6 @@ static auto crc8(const uint8_t* data, size_t len) -> uint8_t {
   uint8_t crc = 0;
   for (size_t i = 0; i < len; i++) {
     crc = S_TABLE[crc ^ data[i]];
-  }
-  return crc;
-}
-
-static auto crc16(const uint8_t* data, size_t len) -> uint16_t {
-  static constexpr auto S_TABLE = []() {
-    std::array<uint16_t, 256> t {};
-    for (int i = 0; i < 256; i++) {
-      uint16_t crc = static_cast<uint16_t>(i << 8);
-      for (int j = 0; j < 8; j++)
-        crc = (crc & 0x8000) ? ((crc << 1) ^ 0x8005) : (crc << 1);
-      t[i] = crc;
-    }
-    return t;
-  }();
-  uint16_t crc = 0;
-  for (size_t i = 0; i < len; i++) {
-    crc = static_cast<uint16_t>((crc << 8) ^ S_TABLE[(crc >> 8) ^ data[i]]);
   }
   return crc;
 }
@@ -204,7 +191,6 @@ class FLACDemuxer final : public BaseDemuxer {
   static constexpr size_t RESIDUAL_LOOKAHEAD = 4096;
   // Where bisecting stops paying off and a forward scan is cheaper.
   static constexpr int64_t SEARCH_GRANULARITY = 64 * 1024;
-  static constexpr size_t NO_SYNC = static_cast<size_t>(-1);
 
   int64_t audio_data_offset_ = 0;
   int64_t current_sample_pos_ = 0;
@@ -477,7 +463,7 @@ private:
       read_end_ = keep;
     }
     if (read_buf_.size() < needed + READ_CHUNK) {
-      read_buf_.resize(needed + READ_CHUNK);
+      read_buf_.resize(std::bit_ceil(needed + READ_CHUNK));
     }
 
     while (avail() < needed) {
@@ -513,19 +499,6 @@ private:
       read_begin_ = 0;
       read_end_ = 0;
     }
-  }
-
-  // Offset of the next frame sync word, or NO_SYNC. A sync takes two bytes, so
-  // a trailing 0xFF is never reported as one.
-  static auto findSync(const uint8_t* p, size_t n) -> size_t {
-    for (size_t i = 0; i + 1 < n;) {
-      const auto* hit = static_cast<const uint8_t*>(memchr(p + i, 0xFF, n - 1 - i));
-      if (!hit) break;
-      i = static_cast<size_t>(hit - p);
-      if ((p[i + 1] & 0xFE) == 0xF8) return i;
-      ++i;
-    }
-    return NO_SYNC;
   }
 
   // RFC 9639 9.1. The CRC-8 tells a real frame from audio containing the sync word.
@@ -632,11 +605,45 @@ private:
     return false;
   }
 
-  // A frame carries no length, so the end is found by walking subframes to the CRC-16.
+  // The end of the frame at cur(), taken from where the next one starts instead of from walking
+  // its subframes, which costs about as much as decoding them. Only a frame that the next in
+  // sequence follows directly and whose CRC-16 holds counts; the rest is for the walk to settle.
+  auto findFrameEnd(const FLACFrameHeader& header, size_t& frame_size) -> bool {
+    // No encoder goes far beyond what the samples take verbatim, a side channel's extra bit included.
+    const size_t limit = 1024 + static_cast<size_t>(header.block_size) * stream_info_.channels *
+                                    (stream_info_.bits_per_sample + 1) / 8;
+    FLACFrameHeader next = {};
+    for (auto pos = static_cast<size_t>(header.size);; ++pos) {
+      for (;;) {
+        const size_t hit = findSync(cur() + pos, avail() - pos);
+        if (hit != NO_SYNC) {
+          pos += hit;
+          break;
+        }
+        pos = std::max(pos, avail() - 1); // the last byte may be the first half of a sync word
+        if (pos > limit || !ensureBytes(avail() + 1)) return false;
+      }
+      if (pos > limit) return false;
+      ensureBytes(pos + MAX_HEADER_SIZE);
+      if (parseFrameHeader(cur() + pos, avail() - pos, next)) {
+        frame_size = pos;
+        break;
+      }
+    }
+
+    const int64_t due = header.coded_number + (header.variable_block_size ? header.block_size : 1);
+    if (next.variable_block_size != header.variable_block_size || next.coded_number != due) return false;
+    // The CRC over a frame and its own CRC-16 is 0, and stays 0 over any zero bytes after them.
+    return cur()[frame_size - 1] != 0 && crc16(cur(), frame_size) == 0;
+  }
+
+  // A frame carries no length. Where the next frame does not give the end away, it is found by
+  // walking subframes to the CRC-16.
   auto locateFrame(FLACFrameHeader& header, size_t& frame_size) -> bool {
     eof_ = false; // the input may have grown since
     for (;;) {
       if (!findNextFrameHeader(header)) return false;
+      if (findFrameEnd(header, frame_size)) return true;
 
       BitReader br(std::span(cur(), avail()));
       br.skipBits(static_cast<size_t>(header.size) * 8);
