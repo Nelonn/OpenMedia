@@ -23,6 +23,95 @@ static auto utf8_to_wstring(const std::string& str) -> std::wstring {
 }
 #endif
 
+#if defined(_WIN32) && !defined(__MINGW32__)
+// Not over std::ifstream: the MSVC library reads a file 4 KiB per call however much is asked for,
+// which costs a system call for every 4 KiB of a payload.
+class FileInputStream final : public InputStream {
+private:
+  HANDLE file_ = INVALID_HANDLE_VALUE;
+  std::string path_;
+  int64_t size_ = 0;
+  int64_t pos_ = 0;
+  bool eof_ = false;
+
+public:
+  explicit FileInputStream(const std::string& filename)
+      : path_(filename) {
+    file_ = CreateFileW(utf8_to_wstring(filename).c_str(), GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL, nullptr);
+    LARGE_INTEGER size {};
+    if (isValid() && GetFileSizeEx(file_, &size)) size_ = size.QuadPart;
+  }
+
+  ~FileInputStream() override {
+    if (isValid()) CloseHandle(file_);
+  }
+
+  FileInputStream(const FileInputStream&) = delete;
+  auto operator=(const FileInputStream&) -> FileInputStream& = delete;
+
+  auto read(std::span<uint8_t> buffer) -> size_t override {
+    if (!isValid()) return 0;
+
+    size_t done = 0;
+    while (done < buffer.size()) {
+      constexpr size_t MAX_CALL = size_t {1} << 30; // the count is 32-bit
+      const auto want = static_cast<DWORD>(std::min(buffer.size() - done, MAX_CALL));
+      OVERLAPPED at {};
+      at.Offset = static_cast<DWORD>(pos_);
+      at.OffsetHigh = static_cast<DWORD>(pos_ >> 32);
+      DWORD got = 0;
+      if (!ReadFile(file_, buffer.data() + done, want, &got, &at) || got == 0) {
+        eof_ = true;
+        break;
+      }
+      done += got;
+      pos_ += got;
+    }
+    return done;
+  }
+
+  auto tell() const -> int64_t override { return isValid() ? pos_ : -1; }
+
+  auto isEOF() const -> bool override { return !isValid() || eof_; }
+
+  auto isValid() const -> bool override { return file_ != INVALID_HANDLE_VALUE; }
+
+  auto skip(size_t bytes) -> bool override {
+    if (bytes == 0) return true;
+    return seek(static_cast<int64_t>(bytes), Whence::CUR);
+  }
+
+  auto canSeek() const -> bool override { return true; }
+
+  auto seek(int64_t pos, Whence whence) -> bool override {
+    if (!isValid()) return false;
+
+    int64_t base = 0;
+    switch (whence) {
+      case Whence::BEG: break;
+      case Whence::CUR: base = pos_; break;
+      case Whence::END: {
+        // Asked again, not `size_`: the file may still be growing.
+        LARGE_INTEGER size {};
+        if (!GetFileSizeEx(file_, &size)) return false;
+        base = size.QuadPart;
+        break;
+      }
+      default: return false;
+    }
+    if (pos < -base) return false;
+    pos_ = base + pos;
+    eof_ = false;
+    return true;
+  }
+
+  auto size() const -> int64_t override { return size_; }
+
+  auto sourcePath() const -> std::string override { return path_; }
+};
+#else
 class FileInputStream final : public InputStream {
 private:
   std::ifstream file_stream_;
@@ -33,11 +122,7 @@ private:
 public:
   explicit FileInputStream(const std::string& filename)
       : path_(filename), size_(0), is_open_(false) {
-#if defined(_WIN32) && !defined(__MINGW32__)
-    file_stream_.open(utf8_to_wstring(filename), std::ios::in | std::ios::binary);
-#else
     file_stream_.open(filename, std::ios::in | std::ios::binary);
-#endif
     if (file_stream_.is_open()) {
       file_stream_.seekg(0, std::ios::end);
       size_ = static_cast<int64_t>(file_stream_.tellg());
@@ -111,6 +196,7 @@ public:
 
   auto sourcePath() const -> std::string override { return path_; }
 };
+#endif
 
 class MemoryInputStream final : public InputStream {
 private:
