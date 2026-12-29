@@ -54,6 +54,14 @@ public:
     static const std::vector<Chapter> none;
     return none;
   }
+
+  // Has readPacket() hand out the packets of these tracks alone, stepping over the others without
+  // reading them: the subtitles of a film are a few kilobytes among gigabytes of pictures. Empty is
+  // every track again. Seeking still follows the picture. Where a format cannot step over anything
+  // this is OM_COMMON_NOT_IMPLEMENTED, and the packets of every track keep coming.
+  virtual auto selectTracks(std::span<const int32_t> indices) -> OMError {
+    return indices.empty() ? OM_SUCCESS : OM_COMMON_NOT_IMPLEMENTED;
+  }
 };
 
 class OPENMEDIA_ABI Muxer {

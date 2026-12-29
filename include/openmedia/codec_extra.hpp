@@ -13,6 +13,12 @@ constexpr Key CODEC_DEC_LOW_DELAY = "low_delay";
 // bool - Apply film grain synthesis on output frames (default true)
 constexpr Key CODEC_DEC_APPLY_FILM_GRAIN = "apply_film_grain";
 
+// Video encoders
+// int32 - Level the stream declares, as the codec writes it (H.264 level_idc: 41 is 4.1; H.265
+// general_level_idc: 123 is 4.1). Absent or 0 = chosen by the encoder. MediaFormat::level is not
+// looked at: in a format copied from a demuxed track it is the level of the source.
+constexpr Key VIDEO_ENC_LEVEL = "level";
+
 // Image decoders
 // int32 - Smallest picture, in pixels, the caller needs (e.g. a thumbnail
 // box). A decoder that can decode at reduced size picks the smallest one still

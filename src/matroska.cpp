@@ -1,3 +1,4 @@
+#include <zlib.h>
 #include <mkvmuxer/mkvmuxer.h>
 #include <mkvmuxer/mkvwriter.h>
 #include <mkvparser/mkvparser.h>
@@ -71,6 +72,13 @@ static constexpr uint64_t MKV_CUES = 0x1C53BB6B;
 
 static constexpr uint64_t MKV_TRACK_TYPE_SUBTITLE = 0x11;
 
+static constexpr uint64_t MKV_CONTENT_ENCODINGS = 0x6D80;
+static constexpr uint64_t MKV_CONTENT_ENCODING = 0x6240;
+static constexpr uint64_t MKV_CONTENT_ENCODING_ORDER = 0x5031;
+static constexpr uint64_t MKV_CONTENT_ENCODING_SCOPE = 0x5032;
+static constexpr uint64_t MKV_CONTENT_COMPRESSION = 0x5034;
+static constexpr uint64_t MKV_CONTENT_COMP_ALGO = 0x4254;
+static constexpr uint64_t MKV_CONTENT_COMP_SETTINGS = 0x4255;
 static constexpr uint64_t MKV_ATTACHMENTS = 0x1941A469;
 static constexpr uint64_t MKV_ATTACHED_FILE = 0x61A7;
 static constexpr uint64_t MKV_FILE_NAME = 0x466E;
@@ -320,6 +328,41 @@ public:
   }
 };
 
+// What a track's frames went through on their way into the file (ContentEncodings), undone to hand
+// out the codec's own bytes: mkvmerge deflates subtitles unless told not to, and strips the bytes
+// every frame of a track starts with.
+struct FrameCompression {
+  bool deflated = false;
+  std::vector<uint8_t> stripped; // what goes back in front, when not deflated
+};
+
+// A frame inflates to no more than this: what claims more is damaged.
+constexpr size_t MAX_INFLATED_FRAME = size_t {256} << 20;
+
+auto inflateFrame(std::span<const uint8_t> packed) -> std::optional<std::vector<uint8_t>> {
+  z_stream stream {};
+  if (inflateInit(&stream) != Z_OK) return std::nullopt;
+  std::vector<uint8_t> plain(std::max<size_t>(packed.size() * 4, 1024));
+  stream.next_in = const_cast<Bytef*>(packed.data());
+  stream.avail_in = static_cast<uInt>(packed.size());
+  size_t done = 0;
+  int status = Z_OK;
+  while (status == Z_OK) {
+    if (done == plain.size()) {
+      if (plain.size() >= MAX_INFLATED_FRAME) break;
+      plain.resize(plain.size() * 2);
+    }
+    stream.next_out = plain.data() + done;
+    stream.avail_out = static_cast<uInt>(plain.size() - done);
+    status = inflate(&stream, Z_NO_FLUSH);
+    done = plain.size() - stream.avail_out;
+  }
+  inflateEnd(&stream);
+  if (status != Z_STREAM_END) return std::nullopt;
+  plain.resize(done);
+  return plain;
+}
+
 class MatroskaDemuxer final : public BaseDemuxer {
   std::unique_ptr<InputStream> input_;
   std::unique_ptr<InputStreamMkvReader> mkv_reader_;
@@ -330,6 +373,9 @@ class MatroskaDemuxer final : public BaseDemuxer {
   // Length-prefixed NAL streams (CodecPrivate is an avcC/hvcC/vvcC record) are
   // rewritten to Annex-B on the way out; indexed by track index.
   std::map<int32_t, std::unique_ptr<BitStreamFilter>> bsf_;
+
+  // By track index, in the order to undo them.
+  std::map<int32_t, std::vector<FrameCompression>> compression_;
 
   const mkvparser::Cluster* current_cluster_ = nullptr;
   const mkvparser::BlockEntry* current_block_entry_ = nullptr;
@@ -428,14 +474,24 @@ public:
     mkv_reader_.reset();
     track_map_.clear();
     bsf_.clear();
+    compression_.clear();
+    selected_tracks_.clear();
     input_.reset();
   }
 
-  auto readPacket() -> Result<Packet, OMError> override {
-    if (current_block_ && current_frame_index_ < current_block_->GetFrameCount())
-      return readFrameFromCurrentBlock();
+  auto selectTracks(std::span<const int32_t> indices) -> OMError override {
+    selected_tracks_.assign(indices.begin(), indices.end());
+    // The frames left in a laced block go with its track.
+    if (current_block_ && !isSelected(current_stream_index_)) current_block_ = nullptr;
+    return OM_SUCCESS;
+  }
 
+  auto readPacket() -> Result<Packet, OMError> override {
     while (true) {
+      while (current_block_ && current_frame_index_ < current_block_->GetFrameCount()) {
+        if (auto packet = readFrameFromCurrentBlock()) return std::move(*packet);
+      }
+
       if (!current_cluster_ || current_cluster_->EOS())
         return Err(OM_FORMAT_END_OF_FILE);
 
@@ -467,7 +523,7 @@ public:
 
       const long long track_num = block->GetTrackNumber();
       auto it = track_map_.find(static_cast<int32_t>(track_num));
-      if (it == track_map_.end()) continue;
+      if (it == track_map_.end() || !isSelected(it->second)) continue;
 
       // What a seek landed in the middle of; see skip_to_keyframe_track_.
       if (it->second == skip_to_keyframe_track_) {
@@ -484,8 +540,6 @@ public:
       // Convert nanoseconds to stream time base units (timecode scale units).
       // time_base = {timecode_scale_, 1_000_000_000}, so 1 unit = timecode_scale_ ns.
       current_timestamp_tc_ = raw_ns >= 0 ? raw_ns / timecode_scale_ : 0;
-
-      return readFrameFromCurrentBlock();
     }
   }
 
@@ -553,6 +607,7 @@ public:
     if (mode == SeekMode::DONT_SYNC) {
       skipToNearestBlock(target_ns, target_track_num);
     } else if (const auto it = track_map_.find(static_cast<int32_t>(target_track_num)); it != track_map_.end()) {
+      // Also where the track is not selected: it may be before it is next read.
       skip_to_keyframe_track_ = it->second;
     }
 
@@ -968,7 +1023,97 @@ private:
     pkt.duration = static_cast<int64_t>(left_s * track.time_base.den / track.time_base.num + 0.5L);
   }
 
-  auto readFrameFromCurrentBlock() -> Result<Packet, OMError> {
+  // Empty where the frame does not inflate.
+  auto readCompressedFrame(const mkvparser::Block::Frame& frame, const std::vector<FrameCompression>& compression)
+      -> Result<std::optional<std::vector<uint8_t>>, OMError> {
+    std::vector<uint8_t> bytes(static_cast<size_t>(frame.len));
+    if (frame.Read(mkv_reader_.get(), bytes.data()) < 0) return Err(OM_FORMAT_PARSE_FAILED);
+    for (const FrameCompression& step : compression) {
+      if (step.deflated) {
+        auto plain = inflateFrame(bytes);
+        if (!plain) return Ok(std::optional<std::vector<uint8_t>> {});
+        bytes = std::move(*plain);
+      } else {
+        bytes.insert(bytes.begin(), step.stripped.begin(), step.stripped.end());
+      }
+    }
+    return Ok(std::optional(std::move(bytes)));
+  }
+
+  // Read here from the track's own bytes: libwebm looks at the encodings of pictures and sound alone,
+  // and it is subtitles that are compressed.
+  void readCompression(const mkvparser::Track& track, int32_t index) {
+    constexpr uint64_t FRAMES = 1;
+    constexpr uint64_t ZLIB = 0;
+    constexpr uint64_t HEADER_STRIPPING = 3;
+    // No description of a track comes near this: one that says so is damaged.
+    constexpr long long MAX_TRACK_ENTRY = 64LL << 20;
+
+    if (track.m_element_size <= 0 || track.m_element_size > MAX_TRACK_ENTRY) return;
+    const std::vector<uint8_t> bytes = readElement(track.m_element_start, track.m_element_size);
+    size_t at = 0;
+    const auto entry = nextEbmlElement(bytes, at);
+    if (!entry) return;
+
+    const auto each = [](std::span<const uint8_t> parent, const auto& visit) {
+      size_t pos = 0;
+      while (pos < parent.size()) {
+        const auto child = nextEbmlElement(parent, pos);
+        if (!child) return;
+        visit(child->id, parent.subspan(child->payload, child->end - child->payload));
+      }
+    };
+    const auto number = [](std::span<const uint8_t> payload) {
+      uint64_t value = 0;
+      for (const uint8_t byte : payload) value = value << 8 | byte;
+      return value;
+    };
+
+    struct Encoding {
+      uint64_t order = 0;
+      uint64_t scope = FRAMES;
+      uint64_t algorithm = ZLIB;
+      bool compression = false;
+      std::vector<uint8_t> settings;
+    };
+    std::vector<Encoding> encodings;
+    each(std::span(bytes).subspan(entry->payload, entry->end - entry->payload), [&](uint64_t id, std::span<const uint8_t> list) {
+      if (id != MKV_CONTENT_ENCODINGS) return;
+      each(list, [&](uint64_t encoding_id, std::span<const uint8_t> fields) {
+        if (encoding_id != MKV_CONTENT_ENCODING) return;
+        Encoding& encoding = encodings.emplace_back();
+        each(fields, [&](uint64_t field, std::span<const uint8_t> value) {
+          if (field == MKV_CONTENT_ENCODING_ORDER) encoding.order = number(value);
+          if (field == MKV_CONTENT_ENCODING_SCOPE) encoding.scope = number(value);
+          if (field != MKV_CONTENT_COMPRESSION) return;
+          encoding.compression = true;
+          each(value, [&](uint64_t setting, std::span<const uint8_t> content) {
+            if (setting == MKV_CONTENT_COMP_ALGO) encoding.algorithm = number(content);
+            if (setting == MKV_CONTENT_COMP_SETTINGS) encoding.settings.assign(content.begin(), content.end());
+          });
+        });
+      });
+    });
+
+    // Undone from the last applied to the first.
+    std::stable_sort(encodings.begin(), encodings.end(), [](const Encoding& a, const Encoding& b) { return a.order > b.order; });
+    std::vector<FrameCompression> steps;
+    for (Encoding& encoding : encodings) {
+      if (!encoding.compression || (encoding.scope & FRAMES) == 0) continue;
+      if (encoding.algorithm == ZLIB) {
+        steps.push_back({.deflated = true});
+      } else if (encoding.algorithm == HEADER_STRIPPING) {
+        steps.push_back({.stripped = std::move(encoding.settings)});
+      } else {
+        log(OM_CATEGORY_DEMUXER, OM_LEVEL_WARNING, "Matroska: track {} is compressed in a way that is not read ({})", index,
+            encoding.algorithm);
+      }
+    }
+    if (!steps.empty()) compression_[index] = std::move(steps);
+  }
+
+  // Empty where the frame is damaged and stepped over: one bad subtitle does not end the film.
+  auto readFrameFromCurrentBlock() -> std::optional<Result<Packet, OMError>> {
     const mkvparser::Block::Frame& frame =
         current_block_->GetFrame(current_frame_index_++);
 
@@ -979,9 +1124,21 @@ private:
                                                 : std::span<const uint8_t> {};
 
     Packet pkt;
-    pkt.allocate(prefix.size() + static_cast<size_t>(frame.len));
-    if (frame.Read(mkv_reader_.get(), pkt.bytes.data() + prefix.size()) < 0)
-      return Err(OM_FORMAT_PARSE_FAILED);
+    if (const auto packed = compression_.find(current_stream_index_); packed != compression_.end()) {
+      auto unpacked = readCompressedFrame(frame, packed->second);
+      if (unpacked.isErr()) return Err(std::move(unpacked).unwrapErr());
+      const auto plain = std::move(unpacked).unwrap();
+      if (!plain) {
+        log(OM_CATEGORY_DEMUXER, OM_LEVEL_WARNING, "Matroska: a damaged compressed frame of track {} is skipped", current_stream_index_);
+        return std::nullopt;
+      }
+      pkt.allocate(prefix.size() + plain->size());
+      if (!plain->empty()) std::memcpy(pkt.bytes.data() + prefix.size(), plain->data(), plain->size());
+    } else {
+      pkt.allocate(prefix.size() + static_cast<size_t>(frame.len));
+      if (frame.Read(mkv_reader_.get(), pkt.bytes.data() + prefix.size()) < 0)
+        return Err(OM_FORMAT_PARSE_FAILED);
+    }
 
     if (filter) {
       const std::span<uint8_t> payload = pkt.bytes.subspan(prefix.size());
@@ -1034,6 +1191,9 @@ private:
       if (!t) continue;
 
       const long type = t->GetType();
+      if (type == mkvparser::Track::kVideo || type == mkvparser::Track::kAudio || type == mkvparser::Track::kSubtitle) {
+        readCompression(*t, next_index);
+      }
 
       if (type == mkvparser::Track::kVideo) {
         const auto* vt = static_cast<const mkvparser::VideoTrack*>(t);
@@ -1059,6 +1219,7 @@ private:
         if (cp && cp_size) {
           track.extradata.assign(cp, cp + cp_size);
           applyNalDecoderConfig(track, next_index);
+          bmff::describeCodedVideo(track);
         }
 
         applyColour(vt, track);

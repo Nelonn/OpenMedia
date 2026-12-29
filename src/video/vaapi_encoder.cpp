@@ -1086,7 +1086,7 @@ public:
       release();
       return error;
     }
-    setupHeaders(options.format.level);
+    setupHeaders(options.extra.getInt32(VIDEO_ENC_LEVEL));
 
     log(OM_CATEGORY_HARDWARE, OM_LEVEL_INFO,
         "[VAAPI] encoding {} {}x{} {}-bit {}, {}, {} rate control, quality level {} of {}, key frame every {} frames, packed headers 0x{:x}{}{}",

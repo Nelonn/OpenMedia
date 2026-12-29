@@ -216,6 +216,7 @@ struct OPENMEDIA_ABI RateControlParams {
 };
 
 struct OPENMEDIA_ABI EncoderOptions {
+  // May be copied from a demuxed track: its level is ignored, see VIDEO_ENC_LEVEL.
   MediaFormat format;
   union {
     char dummy = 0;

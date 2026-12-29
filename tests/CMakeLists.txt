@@ -45,6 +45,11 @@ add_executable(matroska_muxer matroska_muxer.cpp)
 target_link_libraries(matroska_muxer PRIVATE OpenMedia::OpenMedia)
 add_test(NAME matroska_muxer COMMAND matroska_muxer ${CMAKE_CURRENT_SOURCE_DIR}/data)
 
+# matroska_packets: compressed tracks, attachments and picked tracks, in a file the test writes.
+add_executable(matroska_packets matroska_packets.cpp)
+target_link_libraries(matroska_packets PRIVATE OpenMedia::OpenMedia)
+add_test(NAME matroska_packets COMMAND matroska_packets ${CMAKE_CURRENT_SOURCE_DIR}/data)
+
 add_executable(matroska_live_seek matroska_live_seek.cpp)
 target_link_libraries(matroska_live_seek PRIVATE OpenMedia::OpenMedia)
 add_test(NAME matroska_live_seek COMMAND matroska_live_seek)
@@ -110,3 +115,15 @@ add_test(NAME netpbm_tga_bmp COMMAND netpbm_tga_bmp)
 add_executable(tiff_codec tiff_codec.cpp)
 target_link_libraries(tiff_codec PRIVATE OpenMedia::OpenMedia)
 add_test(NAME tiff_codec COMMAND tiff_codec)
+
+# dovi_rpu: Dolby Vision RPUs written by the test and read back (no data files). The parser is internal.
+add_executable(dovi_rpu dovi_rpu.cpp ${PROJECT_SOURCE_DIR}/src/video/dovi_rpu.cpp
+        ${PROJECT_SOURCE_DIR}/src/util/bit_reader.cpp)
+target_include_directories(dovi_rpu PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(dovi_rpu PRIVATE OpenMedia::OpenMedia)
+add_test(NAME dovi_rpu COMMAND dovi_rpu)
+
+# hdr10_plus: HDR10+ messages written by the test and read back (no data files).
+add_executable(hdr10_plus hdr10_plus.cpp)
+target_link_libraries(hdr10_plus PRIVATE OpenMedia::OpenMedia)
+add_test(NAME hdr10_plus COMMAND hdr10_plus)

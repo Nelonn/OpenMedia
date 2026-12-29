@@ -378,8 +378,8 @@ public:
     param.sSpatialLayers[0].iSpatialBitrate = param.iTargetBitrate;
     param.sSpatialLayers[0].iMaxSpatialBitrate = max_bitrate > 0 ? max_bitrate : param.iTargetBitrate;
     param.sSpatialLayers[0].uiProfileIdc = PRO_BASELINE;
-    if (options.format.level != 0) {
-      param.sSpatialLayers[0].uiLevelIdc = static_cast<ELevelIdc>(options.format.level);
+    if (const int32_t level = extra.getInt32(VIDEO_ENC_LEVEL); level > 0) {
+      param.sSpatialLayers[0].uiLevelIdc = static_cast<ELevelIdc>(level);
     }
     set_int32(OPENH264_ENC_LAYER_QP, param.sSpatialLayers[0].iDLayerQp);
     set_int32(OPENH264_ENC_SLICE_MODE, param.sSpatialLayers[0].sSliceArgument.uiSliceMode);

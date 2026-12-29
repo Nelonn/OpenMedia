@@ -1,6 +1,7 @@
 #include "avcodec.hpp"
 #include "ffmpeg_loader.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -84,6 +85,13 @@ void AVDeleter<::AVPacket>::operator()(::AVPacket* ptr) const {
 template<>
 void AVDeleter<::AVCodecParserContext>::operator()(::AVCodecParserContext* ptr) const {
   if (ptr) LibAVCodec::getInstance().av_parser_close(ptr);
+}
+
+// `value` in units of 1/scale. In 64 bits: FFmpeg writes 1000 nits as 10000000/10000, which times
+// the scale does not fit in an int.
+template <class T>
+static auto scaleRational(const AVRational& value, int64_t scale) -> T {
+  return value.den != 0 ? static_cast<T>(value.num * scale / value.den) : T {0};
 }
 
 // The QuickTime four-CC of a ProRes profile, as FFmpeg keeps it in codec_tag; 0 when not stated.
@@ -308,6 +316,59 @@ public:
   }
 
 private:
+  static auto toDolbyVision(const AVDOVIMetadata& in) -> std::shared_ptr<const OMDolbyVisionMetadata> {
+    const auto toFloat = [](AVRational r) { return r.den != 0 ? static_cast<float>(av_q2d(r)) : 0.0f; };
+    const AVDOVIRpuDataHeader& header = *av_dovi_get_header(&in);
+    const AVDOVIDataMapping& mapping = *av_dovi_get_mapping(&in);
+    const AVDOVIColorMetadata& color = *av_dovi_get_color(&in);
+    const auto coefficient = [&](int64_t value) {
+      return static_cast<float>(std::ldexp(static_cast<double>(value), -header.coef_log2_denom));
+    };
+
+    auto out = std::make_shared<OMDolbyVisionMetadata>();
+    for (int c = 0; c < 3; ++c) {
+      const AVDOVIReshapingCurve& from = mapping.curves[c];
+      OMDolbyVisionCurve& to = out->curves[c];
+      if (from.num_pivots < 2 || from.num_pivots > std::size(to.pivots)) return nullptr;
+      to.num_pivots = from.num_pivots;
+      for (int i = 0; i < from.num_pivots; ++i) {
+        to.pivots[i] = std::ldexp(static_cast<float>(from.pivots[i]), -header.bl_bit_depth);
+      }
+      for (int i = 0; i + 1 < from.num_pivots; ++i) {
+        OMDolbyVisionCurve::Piece& piece = to.pieces[i];
+        if (from.mapping_idc[i] == AV_DOVI_MAPPING_MMR) {
+          piece.mmr_order = from.mmr_order[i];
+          piece.mmr_constant = coefficient(from.mmr_constant[i]);
+          for (int j = 0; j < std::min<int>(from.mmr_order[i], 3); ++j) {
+            for (int k = 0; k < 7; ++k) piece.mmr[j][k] = coefficient(from.mmr_coef[i][j][k]);
+          }
+        } else {
+          for (int k = 0; k <= std::min<int>(from.poly_order[i], 2); ++k) {
+            piece.polynomial[k] = coefficient(from.poly_coef[i][k]);
+          }
+        }
+      }
+    }
+    for (int i = 0; i < 9; ++i) {
+      out->ycc_to_rgb[i / 3][i % 3] = toFloat(color.ycc_to_rgb_matrix[i]);
+      out->rgb_to_lms[i / 3][i % 3] = toFloat(color.rgb_to_lms_matrix[i]);
+    }
+    for (int i = 0; i < 3; ++i) out->ycc_offset[i] = toFloat(color.ycc_to_rgb_offset[i]);
+    out->source_min_pq = color.source_min_pq;
+    out->source_max_pq = color.source_max_pq;
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 12, 100)
+    for (int i = 0; i < in.num_ext_blocks; ++i) {
+      const AVDOVIDmData& block = *av_dovi_get_ext(&in, i);
+      if (block.level != 1) continue;
+      out->min_pq = block.l1.min_pq;
+      out->max_pq = block.l1.max_pq;
+      out->avg_pq = block.l1.avg_pq;
+      out->has_light = block.l1.max_pq > 0;
+    }
+#endif
+    return out;
+  }
+
   static auto convertAVFrameToFrame(AVMediaType media_type, AVFrame* av_frame) -> std::optional<Frame> {
     if (!av_frame) return std::nullopt;
 
@@ -334,13 +395,13 @@ private:
         picture.mastering_display.has_value = md->has_primaries && md->has_luminance;
         if (picture.mastering_display.has_value) {
           for (int i = 0; i < 3; ++i) {
-            picture.mastering_display.display_primaries[i][0] = static_cast<uint16_t>(md->display_primaries[i][0].num * 50000 / md->display_primaries[i][0].den);
-            picture.mastering_display.display_primaries[i][1] = static_cast<uint16_t>(md->display_primaries[i][1].num * 50000 / md->display_primaries[i][1].den);
+            picture.mastering_display.display_primaries[i][0] = scaleRational<uint16_t>(md->display_primaries[i][0], 50000);
+            picture.mastering_display.display_primaries[i][1] = scaleRational<uint16_t>(md->display_primaries[i][1], 50000);
           }
-          picture.mastering_display.white_point[0] = static_cast<uint16_t>(md->white_point[0].num * 50000 / md->white_point[0].den);
-          picture.mastering_display.white_point[1] = static_cast<uint16_t>(md->white_point[1].num * 50000 / md->white_point[1].den);
-          picture.mastering_display.max_display_mastering_luminance = static_cast<uint32_t>(md->max_luminance.num * 10000 / md->max_luminance.den);
-          picture.mastering_display.min_display_mastering_luminance = static_cast<uint32_t>(md->min_luminance.num * 10000 / md->min_luminance.den);
+          picture.mastering_display.white_point[0] = scaleRational<uint16_t>(md->white_point[0], 50000);
+          picture.mastering_display.white_point[1] = scaleRational<uint16_t>(md->white_point[1], 50000);
+          picture.mastering_display.max_display_mastering_luminance = scaleRational<uint32_t>(md->max_luminance, 10000);
+          picture.mastering_display.min_display_mastering_luminance = scaleRational<uint32_t>(md->min_luminance, 10000);
         }
       }
 
@@ -349,6 +410,10 @@ private:
         picture.content_light_level.has_value = true;
         picture.content_light_level.max_content_light_level = static_cast<uint16_t>(cll->MaxCLL);
         picture.content_light_level.max_pic_average_light_level = static_cast<uint16_t>(cll->MaxFALL);
+      }
+
+      if (auto* sd = util.av_frame_get_side_data(av_frame, AV_FRAME_DATA_DOVI_METADATA)) {
+        picture.dolby_vision = toDolbyVision(*reinterpret_cast<const AVDOVIMetadata*>(sd->data));
       }
 
       picture.allocate();

@@ -515,6 +515,66 @@ auto describeSps(NalCodec codec, const ParameterSets& sets) -> std::optional<Vid
 
 namespace {
 
+auto chromaFormatFromIdc(uint32_t idc) -> OMChromaFormat {
+  switch (idc) {
+    case 0: return OM_CHROMA_400;
+    case 1: return OM_CHROMA_420;
+    case 2: return OM_CHROMA_422;
+    case 3: return OM_CHROMA_444;
+    default: return OM_CHROMA_UNKNOWN;
+  }
+}
+
+} // namespace
+
+void describeCodedVideo(Track& track) {
+  if (track.format.type != OM_MEDIA_VIDEO) return;
+  auto& format = track.format;
+  auto& video = format.video;
+  const std::span<const uint8_t> data = track.extradata;
+  const auto level = [&](int32_t coded) { if (format.level <= 0) format.level = coded; };
+
+  switch (format.codec_id) {
+    case OM_CODEC_H264:
+    case OM_CODEC_H265: {
+      const NalCodec codec = format.codec_id == OM_CODEC_H264 ? NalCodec::AVC : NalCodec::HEVC;
+      ParameterSets sets;
+      parameterSetsFromExtradata(codec, data, sets);
+      const auto geometry = describeSps(codec, sets);
+      if (!geometry || geometry->bit_depth_luma > 16) return;
+      video.bit_depth = geometry->bit_depth_luma;
+      video.chroma_format = chromaFormatFromIdc(geometry->chroma_format_idc);
+      level(geometry->level);
+      return;
+    }
+    case OM_CODEC_AV1: { // av1C
+      if (data.size() < 4 || data[0] != 0x81) return;
+      const uint8_t flags = data[2];
+      video.bit_depth = (flags & 0x40) == 0 ? 8 : (flags & 0x20) != 0 ? 12 : 10;
+      video.chroma_format = (flags & 0x10) != 0   ? OM_CHROMA_400
+                            : (flags & 0x04) != 0 ? OM_CHROMA_420
+                            : (flags & 0x08) != 0 ? OM_CHROMA_422
+                                                  : OM_CHROMA_444;
+      level(data[1] & 0x1F);
+      return;
+    }
+    case OM_CODEC_VP9: { // vpcC from `profile` on; what Matroska keeps has no level in its second byte
+      if (data.size() < 8 || data[0] > 3 || data[1] < 10) return;
+      const uint32_t subsampling = (data[2] >> 1) & 7u;
+      video.bit_depth = data[2] >> 4;
+      video.chroma_format = subsampling <= 1   ? OM_CHROMA_420
+                            : subsampling == 2 ? OM_CHROMA_422
+                            : subsampling == 3 ? OM_CHROMA_444
+                                               : OM_CHROMA_UNKNOWN;
+      level(data[1]);
+      return;
+    }
+    default: return;
+  }
+}
+
+namespace {
+
 void writeNalArray(BoxWriter& w, std::span<const std::span<const uint8_t>> nals) {
   for (const auto nal : nals) {
     w.u16(static_cast<uint16_t>(nal.size()));

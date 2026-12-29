@@ -42,6 +42,7 @@ target_sources(OpenMedia PRIVATE
         include/openmedia/format_detector.hpp
         include/openmedia/format_registry.hpp
         include/openmedia/frame.hpp
+        include/openmedia/hdr10_plus.hpp
         include/openmedia/io.hpp
         include/openmedia/log.hpp
         include/openmedia/macro.h
@@ -132,6 +133,9 @@ target_sources(OpenMedia PRIVATE
         src/video/parser/start_code_neon.cpp
         src/video/parser/start_code_sve.cpp
         src/video/raw_video_decoder.cpp
+        src/video/dovi_rpu.cpp
+        src/video/dovi_rpu.hpp
+        src/video/hdr10_plus.cpp
 )
 
 set(OPENMEDIA_VERSION_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/include/openmedia/version.h")
@@ -321,6 +325,7 @@ endif ()
 
 if (OPENMEDIA_MATROSKA)
     target_link_libraries(OpenMedia PRIVATE webm::webm)
+    target_link_libraries(OpenMedia PRIVATE ZLIB::ZLIB)  # compressed tracks
     target_sources(OpenMedia PRIVATE src/matroska.cpp)
     target_compile_definitions(OpenMedia PRIVATE OPENMEDIA_MATROSKA)
 endif ()

@@ -1,12 +1,17 @@
 #include <openmedia/hw_cuda.h>
+#include <algorithm>
+#include <array>
 #include <codecs.hpp>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <openmedia/codec_api.hpp>
 #include <openmedia/video.hpp>
 #include <queue>
+#include <utility>
 #include <vector>
+#include "dovi_rpu.hpp"
 #include "dx_h264.hpp"
 #include "nv_common.hpp"
 #include "nv_loader.hpp"
@@ -143,6 +148,16 @@ class NVDec final : public Decoder {
   std::shared_ptr<NVDecFramePool> pool_;
   dx_h264::State h264_;
 
+  static constexpr uint32_t DECODE_SURFACES = 16;
+  dovi::RpuParser dolby_vision_;
+  // H.265: of the packet being parsed, and of the picture last decoded into each surface, as the
+  // parser shows pictures in another order than it is given them.
+  std::shared_ptr<const OMDolbyVisionMetadata> packet_dolby_vision_;
+  std::array<std::shared_ptr<const OMDolbyVisionMetadata>, DECODE_SURFACES> surface_dolby_vision_;
+  // AV1: by the time of the packet. A picture decoded hidden is shown by a later packet, and it is
+  // that one the metadata comes with.
+  std::deque<std::pair<int64_t, std::shared_ptr<const OMDolbyVisionMetadata>>> shown_dolby_vision_;
+
   static auto CUDAAPI handleVideoSequence(void* user_data, CUVIDEOFORMAT* format) -> int {
     return static_cast<NVDec*>(user_data)->onVideoSequence(format);
   }
@@ -225,7 +240,7 @@ class NVDec final : public Decoder {
     create_info.OutputFormat = layout->surface;
     create_info.bitDepthMinus8 = format->bit_depth_luma_minus8;
     create_info.DeinterlaceMode = cudaVideoDeinterlaceMode_Adaptive;
-    create_info.ulNumDecodeSurfaces = 16;
+    create_info.ulNumDecodeSurfaces = DECODE_SURFACES;
     create_info.ulNumOutputSurfaces = 1;
     create_info.ulCreationFlags = cudaVideoCreate_PreferCUVID;
     create_info.ulWidth = format->coded_width;
@@ -358,7 +373,23 @@ class NVDec final : public Decoder {
       openmedia::log(OM_CATEGORY_DECODER, OM_LEVEL_ERROR, "NVDEC: cuvidDecodePicture failed with error {}", (int) res);
       return 0;
     }
+    if (const auto index = static_cast<uint32_t>(params->CurrPicIdx); index < surface_dolby_vision_.size()) {
+      surface_dolby_vision_[index] = packet_dolby_vision_;
+    }
     return 1;
+  }
+
+  auto dolbyVisionOf(const CUVIDPARSERDISPINFO& info) -> std::shared_ptr<const OMDolbyVisionMetadata> {
+    if (codec_id_ == OM_CODEC_AV1) {
+      const auto shown = std::ranges::find(shown_dolby_vision_, static_cast<int64_t>(info.timestamp),
+                                           [](const auto& entry) { return entry.first; });
+      if (shown == shown_dolby_vision_.end()) return nullptr;
+      auto metadata = std::move(shown->second);
+      shown_dolby_vision_.erase(shown_dolby_vision_.begin(), std::next(shown));
+      return metadata;
+    }
+    const auto index = static_cast<uint32_t>(info.picture_index);
+    return index < surface_dolby_vision_.size() ? surface_dolby_vision_[index] : nullptr;
   }
 
   auto onPictureDisplay(CUVIDPARSERDISPINFO* info) -> int {
@@ -387,8 +418,11 @@ class NVDec final : public Decoder {
       return 1;
     }
 
+    Frame frame = makeFrame(*copy, info->timestamp);
+    std::get<Picture>(frame.data).dolby_vision = dolbyVisionOf(*info);
+
     std::lock_guard lock(frames_mutex_);
-    decoded_frames_.push_back(makeFrame(*copy, info->timestamp));
+    decoded_frames_.push_back(std::move(frame));
     return 1;
   }
 
@@ -428,7 +462,7 @@ public:
       case OM_CODEC_AV1: parser_params.CodecType = cudaVideoCodec_AV1; break;
       default: return OM_CODEC_NOT_SUPPORTED;
     }
-    parser_params.ulMaxNumDecodeSurfaces = 16;
+    parser_params.ulMaxNumDecodeSurfaces = DECODE_SURFACES;
     parser_params.pUserData = this;
     parser_params.pfnSequenceCallback = NVDec::handleVideoSequence;
     parser_params.pfnDecodePicture = NVDec::handlePictureDecode;
@@ -466,6 +500,15 @@ public:
 
     std::span<const uint8_t> bytes = packet.bytes;
 
+    if (codec_id_ == OM_CODEC_H265) packet_dolby_vision_ = dolby_vision_.parseHevc(bytes);
+    if (codec_id_ == OM_CODEC_AV1) {
+      if (auto metadata = dolby_vision_.parseAv1(bytes)) {
+        shown_dolby_vision_.emplace_back(packet.pts, std::move(metadata));
+        // Of packets that never showed anything.
+        if (shown_dolby_vision_.size() > 2 * DECODE_SURFACES) shown_dolby_vision_.pop_front();
+      }
+    }
+
     cupkt.payload = bytes.data();
     cupkt.payload_size = (uint32_t) bytes.size();
     cupkt.timestamp = packet.pts;
@@ -490,6 +533,10 @@ public:
 
   void flush() override {
     decode(Packet {});
+    dolby_vision_.reset();
+    packet_dolby_vision_ = nullptr;
+    surface_dolby_vision_ = {};
+    shown_dolby_vision_.clear();
   }
 
   void release() {

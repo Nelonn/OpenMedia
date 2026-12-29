@@ -7,6 +7,7 @@
 #include <vector>
 #include <util/c_log.hpp>
 #include <util/io_util.hpp>
+#include <video/dovi_rpu.hpp>
 
 namespace openmedia {
 
@@ -36,6 +37,7 @@ class Dav1dDecoder final : public Decoder {
   Dav1dSettings settings_ = {};
   bool initialized_ = false;
   VideoFormat output_format_ = {};
+  dovi::RpuParser dolby_vision_;
 
   static auto wrapPacket(const Packet& packet, Dav1dData& data) -> int {
     if (packet.buffer) {
@@ -157,7 +159,7 @@ class Dav1dDecoder final : public Decoder {
     }
   }
 
-  static auto appendPicture(Dav1dPicture& pic, std::vector<Frame>& frames) -> OMError {
+  auto appendPicture(Dav1dPicture& pic, std::vector<Frame>& frames) -> OMError {
     std::unique_ptr<Dav1dPicture, decltype(&dav1d_picture_unref)> guard(&pic, &dav1d_picture_unref);
 
     const OMPixelFormat pixel_format = toPixelFormat(pic.p.layout, pic.p.bpc);
@@ -167,6 +169,13 @@ class Dav1dDecoder final : public Decoder {
 
     Picture out_pic(pixel_format, pic.p.w, pic.p.h);
     describeColor(pic, out_pic);
+    for (size_t i = 0; i < pic.n_itut_t35; ++i) {
+      const Dav1dITUTT35& t35 = pic.itut_t35[i];
+      std::vector<uint8_t> message {t35.country_code};
+      if (t35.country_code == 0xFF) message.push_back(t35.country_code_extension_byte);
+      message.insert(message.end(), t35.payload, t35.payload + t35.payload_size);
+      if (auto metadata = dolby_vision_.parseT35(message)) out_pic.dolby_vision = std::move(metadata);
+    }
 
     // Chroma rounds up: an odd size still has a chroma sample for its last column or row.
     const uint32_t bytes_per_sample = pic.p.bpc > 8 ? 2 : 1;
@@ -294,6 +303,7 @@ public:
   void flush() override {
     if (ctx_) {
       dav1d_flush(ctx_.get());
+      dolby_vision_.reset();
     }
   }
 };

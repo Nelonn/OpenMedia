@@ -158,6 +158,46 @@ struct OPENMEDIA_ABI OMContentLightLevel {
   bool has_value = false;
 };
 
+// How one component of a Dolby Vision base layer is reshaped: the range of the signal is cut at the
+// pivots, and each piece has a polynomial of the component itself or a regression over all three.
+struct OPENMEDIA_ABI OMDolbyVisionCurve {
+  struct Piece {
+    float polynomial[3] = {};   // x^0, x^1, x^2
+    uint8_t mmr_order = 0;      // 1..3, or 0 where the polynomial is what applies
+    float mmr_constant = 0.0f;
+    float mmr[3][7] = {};       // per order: x, y, z, xy, xz, yz, xyz, each to that power
+  };
+
+  uint8_t num_pivots = 0;       // 2..9
+  float pivots[9] = {};         // ascending; 0..1 over the code values of the base layer
+  Piece pieces[8] = {};         // num_pivots - 1 of them
+};
+
+// The dynamic metadata of a Dolby Vision picture. The sample, 0..1 over all the code values, goes
+// through the curves, then ycc_to_rgb * (sample - ycc_offset), the PQ EOTF and rgb_to_lms, which
+// gives linear BT.2020 LMS without crosstalk. Light levels are 12-bit PQ codes.
+struct OPENMEDIA_ABI OMDolbyVisionMetadata {
+  OMDolbyVisionCurve curves[3];
+  float ycc_to_rgb[3][3] = {};
+  float ycc_offset[3] = {};
+  float rgb_to_lms[3][3] = {};
+  uint16_t source_min_pq = 0; // of the mastering display
+  uint16_t source_max_pq = 0;
+  bool has_light = false;     // whether the levels of this very picture follow
+  uint16_t min_pq = 0;
+  uint16_t max_pq = 0;
+  uint16_t avg_pq = 0;
+};
+
+// How the colour of a coded picture is sampled against its luma.
+enum OMChromaFormat : uint8_t {
+  OM_CHROMA_UNKNOWN = 0,
+  OM_CHROMA_400, // no colour
+  OM_CHROMA_420,
+  OM_CHROMA_422,
+  OM_CHROMA_444,
+};
+
 // In stored pixels. All zero means "nothing signalled" and "show the whole picture" alike.
 struct OPENMEDIA_ABI OMCrop {
   uint32_t left;
@@ -447,6 +487,8 @@ struct OPENMEDIA_ABI Picture {
 
   OMMasteringDisplayMetadata mastering_display;
   OMContentLightLevel content_light_level;
+  // Null for a picture without any.
+  std::shared_ptr<const OMDolbyVisionMetadata> dolby_vision;
 
   PlaneSpan<4> planes;
 

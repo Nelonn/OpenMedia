@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <openmedia/format_api.hpp>
 #include <openmedia/io.hpp>
@@ -14,6 +15,13 @@ protected:
   std::vector<Track> tracks_;
   Dictionary metadata_;
   std::vector<Chapter> chapters_;
+  // See selectTracks(); empty is all of them.
+  std::vector<int32_t> selected_tracks_;
+
+  auto isSelected(int32_t index) const -> bool {
+    return selected_tracks_.empty() ||
+           std::find(selected_tracks_.begin(), selected_tracks_.end(), index) != selected_tracks_.end();
+  }
 
 public:
   BaseDemuxer() = default;
@@ -24,6 +32,7 @@ public:
     tracks_.clear();
     metadata_.clear();
     chapters_.clear();
+    selected_tracks_.clear();
   }
 
   auto tracks() const -> const std::vector<Track>& override {

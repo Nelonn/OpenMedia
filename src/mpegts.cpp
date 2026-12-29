@@ -6,6 +6,7 @@
 #include <openmedia/codec_defs.h>
 #include <openmedia/log.hpp>
 #include <audio/truehd/truehd.hpp>
+#include <bmff/codec_config.hpp>
 #include <util/bit_reader.hpp>
 #include <util/fifo.hpp>
 #include <util/timescale.hpp>
@@ -807,6 +808,7 @@ private:
     } else {
       describeHevc(payload, track);
     }
+    bmff::describeCodedVideo(track);
     return keyframe;
   }
 

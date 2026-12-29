@@ -58,6 +58,7 @@ typedef struct OMCudaExternalMemory OMCudaExternalMemory;
 typedef enum OMCudaHandleType {
   OM_CUDA_HANDLE_OPAQUE_FD = 1,    // a POSIX file descriptor: CUDA owns it once the import worked
   OM_CUDA_HANDLE_OPAQUE_WIN32 = 2, // a Win32 NT handle: stays the caller's (CUDA keeps a reference)
+  OM_CUDA_HANDLE_D3D12_RESOURCE = 3, // the NT handle of a shared, committed ID3D12Resource: stays the caller's
 } OMCudaHandleType;
 
 // Null when CUDA (or its external memory API) is not there or refuses the memory; the reason is

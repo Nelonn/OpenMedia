@@ -12,6 +12,7 @@
 
 #include <annexb.hpp>
 #include <bmff/atoms.hpp>
+#include <bmff/codec_config.hpp>
 #include <bmff/encryption.hpp>
 #include <bmff/metadata.hpp>
 #include <bmff/muxer.hpp>
@@ -329,10 +330,19 @@ public:
     t.table = {};
   }
 
+  auto selectTracks(std::span<const int32_t> indices) -> OMError override {
+    selected_tracks_.assign(indices.begin(), indices.end());
+    return OM_SUCCESS;
+  }
+
   auto readPacket() -> Result<Packet, OMError> override {
     if (parsing_state_ != ParsingState::READY)
       return Err(OM_COMMON_NOT_INITIALIZED);
-    const size_t index = nextSampleIndex();
+    size_t index = nextSampleIndex();
+    while (index < samples_.size() && !isSelected(samples_[index].streamIndex())) {
+      markRead(index);
+      index = nextSampleIndex();
+    }
     if (index >= samples_.size()) return Err(OM_FORMAT_END_OF_FILE);
 
     const Sample sample = samples_[index];
@@ -964,6 +974,7 @@ private:
         t.track.nb_frames = static_cast<int64_t>(extent.sample_count);
         setEditListPadding(t, extent.pts_end);
       }
+      bmff::describeCodedVideo(t.track);
       tracks_.push_back(t.track);
     }
 

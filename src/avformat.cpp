@@ -10,6 +10,7 @@
 #include <thread>
 #include <util/demuxer_base.hpp>
 #include <avcodec.hpp>
+#include <bmff/codec_config.hpp>
 
 namespace openmedia {
 
@@ -315,6 +316,7 @@ private:
             stream->codecpar->extradata,
             stream->codecpar->extradata + stream->codecpar->extradata_size);
       }
+      bmff::describeCodedVideo(track);
 
       tracks_.push_back(std::move(track));
     }

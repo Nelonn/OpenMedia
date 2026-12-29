@@ -178,6 +178,11 @@ OMCudaExternalMemory* HWCudaContext_importMemory(OMCudaContext* context, OMCudaH
     if (!win32_handle) return nullptr;
     desc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32;
     desc.handle.win32.handle = win32_handle;
+  } else if (type == OM_CUDA_HANDLE_D3D12_RESOURCE) {
+    if (!win32_handle) return nullptr;
+    desc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE;
+    desc.handle.win32.handle = win32_handle;
+    dedicated = 1; // CUDA requires it for a committed resource
   } else {
     return nullptr;
   }

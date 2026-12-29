@@ -67,6 +67,8 @@ struct OPENMEDIA_ABI MediaFormat {
       OMCrop crop;
       OMMasteringDisplayMetadata mastering_display;
       OMContentLightLevel content_light_level;
+      uint32_t bit_depth;
+      OMChromaFormat chroma_format;
     } video;
   };
 };

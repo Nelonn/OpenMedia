@@ -11,6 +11,7 @@
 #include <span>
 #include <video/parser/h264_parser.hpp>
 #include <video/parser/h265_parser.hpp>
+#include <video/dovi_rpu.hpp>
 #include <video/hdr_sei.hpp>
 #include <util/color_codes.hpp>
 #include <video/parser/vp9_parser.hpp>
@@ -179,6 +180,8 @@ class VulkanDecoder final : public Decoder {
   video_parser::H265AccessUnitParser h265_parser_;
   video_parser::VP9FrameParser vp9_parser_;
   video_parser::AV1ObuParser av1_parser_;
+  dovi::RpuParser dolby_vision_;
+  std::shared_ptr<const OMDolbyVisionMetadata> picture_dolby_vision_; // of the packet being decoded
   bool has_av1_seq_ = false;
   AV1DpbRef av1_refs_[8] = {};
   VP9DpbRef vp9_refs_[8] = {};
@@ -204,6 +207,7 @@ public:
     pic.color_range = output_format_.color_range;
     pic.mastering_display = output_format_.mastering_display;
     pic.content_light_level = output_format_.content_light_level;
+    pic.dolby_vision = picture_dolby_vision_;
     pic.buffer = std::make_shared<VulkanHardwarePicture>(coincide_supported_ ? &slot->picture : &output_pic_proxy_);
     frame.data = std::move(pic);
     return frame;
@@ -687,6 +691,7 @@ public:
       // out before the packet disappears into the hardware decoder.
       hdr_sei::parseAnnexB(packet.bytes, true, output_format_.mastering_display,
                            output_format_.content_light_level);
+      picture_dolby_vision_ = dolby_vision_.parseHevc(packet.bytes);
       auto parsed_frames = h265_parser_.parse(packet.bytes);
       has_h265_sps_ = h265_parser_.hasSps();
       has_h265_pps_ = h265_parser_.hasPps();
@@ -730,6 +735,7 @@ public:
       return Ok(std::move(frames));
     } else if (codec_id_ == OM_CODEC_AV1) {
       auto parsed_frames = av1_parser_.parse(packet.bytes);
+      picture_dolby_vision_ = dolby_vision_.parseAv1(packet.bytes);
       const auto& seq = av1_parser_.sequenceHeader();
       if (seq.valid) {
         if (!has_av1_seq_ || seq.color_config.bit_depth != bit_depth_ || !video_session_) {
@@ -919,6 +925,8 @@ public:
     h265_parser_.reset();
     vp9_parser_.reset();
     av1_parser_.reset();
+    dolby_vision_.reset();
+    picture_dolby_vision_ = nullptr;
   }
 
 private:

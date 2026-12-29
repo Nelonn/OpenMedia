@@ -21,6 +21,7 @@
 #include <video/parser/av1_parser.hpp>
 #include <video/parser/vp9_parser.hpp>
 #include <video/parser/h265_parser.hpp>
+#include <video/dovi_rpu.hpp>
 #include <video/hdr_sei.hpp>
 #include <video/decode_report.hpp>
 #include <video/dx_surface.hpp>
@@ -1198,6 +1199,7 @@ class DX11Decoder final : public Decoder, private DecodeReport {
 
   dx_h264::State h264_;
   std::unique_ptr<video_parser::H265AccessUnitParser> h265_;
+  dovi::RpuParser dolby_vision_;
   std::unique_ptr<video_parser::AV1ObuParser> av1_;
   std::unique_ptr<video_parser::VP9FrameParser> vp9_;
   // Maps each VP9 reference slot (0..7) to the DPB texture index holding it.
@@ -1415,6 +1417,7 @@ public:
     h264_.resetPoc();
     if (h265_) h265_->restart();
     if (av1_) av1_->reset();
+    dolby_vision_.reset();
     for (auto& r : av1_ref_slot_) r = -1;
     if (vp9_) vp9_->reset();
     for (auto& r : vp9_ref_slot_) r = -1;
@@ -1774,6 +1777,8 @@ private:
     hdr_sei::parseAnnexB(packet.bytes, true, output_format_.mastering_display,
                          output_format_.content_light_level);
 
+    const auto dolby_vision = dolby_vision_.parseHevc(packet.bytes);
+
     if (!h265_) return Err(OM_CODEC_DECODE_FAILED);
     auto frames = h265_->parse(packet.bytes, true);
     if (frames.empty()) {
@@ -1882,6 +1887,8 @@ private:
       if (!picture.has_value()) {
         return Err(rejectFrame(OM_CODEC_DECODE_FAILED, "H.265 could not read back slot {}", current_slot));
       }
+
+      picture->dolby_vision = dolby_vision;
 
       h265_dpb_.store(current_slot, poc, parsed.is_reference);
 
@@ -2171,6 +2178,7 @@ private:
   auto decodeAV1(const Packet& packet) -> Result<std::vector<Frame>, OMError> {
     if (!av1_) return Err(OM_CODEC_DECODE_FAILED);
     auto parsed_frames = av1_->parse(packet.bytes);
+    const auto dolby_vision = dolby_vision_.parseAv1(packet.bytes);
     if (parsed_frames.empty()) return Ok(std::vector<Frame> {});
 
     std::vector<Frame> output;
@@ -2185,6 +2193,7 @@ private:
         if (slot < 0) continue;
         setAV1OutputSize(h);
         if (auto pic = download(static_cast<uint32_t>(slot))) {
+          pic->dolby_vision = dolby_vision;
           Frame frame = {};
           frame.pts = packet.pts;
           frame.dts = packet.dts;
@@ -2283,6 +2292,7 @@ private:
         setAV1OutputSize(h);
         auto pic = download(slot);
         if (!pic.has_value()) return Err(OM_CODEC_DECODE_FAILED);
+        pic->dolby_vision = dolby_vision;
         Frame frame = {};
         frame.pts = packet.pts;
         frame.dts = packet.dts;

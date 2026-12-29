@@ -120,6 +120,9 @@ auto buildVvcC(const ParameterSets& sets, bool complete) -> std::optional<std::v
 // Picture size and depth as the sequence parameter set states them.
 auto describeSps(NalCodec codec, const ParameterSets& sets) -> std::optional<VideoGeometry>;
 
+// Fills in the level, bit depth and chroma format of a video track from its extradata.
+void describeCodedVideo(Track& track);
+
 // ---- AV1 ------------------------------------------------------------------------------------
 
 // Drops temporal delimiters and padding, as AV1 in ISO BMFF requires. Empty when nothing is

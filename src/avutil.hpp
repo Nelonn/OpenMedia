@@ -13,6 +13,7 @@ extern "C" {
 #include <libavutil/samplefmt.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/mem.h>
+#include <libavutil/dovi_meta.h>
 #include <libavutil/mastering_display_metadata.h>
 
 #include <libavcodec/codec_id.h>

@@ -1,6 +1,7 @@
 #include "vaapi_codecs.hpp"
 
 #include "decode_report.hpp"
+#include "dovi_rpu.hpp"
 #include "dx_h264.hpp"
 #include "dx_h265.hpp"
 #include "h264_dpb.hpp"
@@ -383,6 +384,8 @@ public:
     if (h265_) h265_->restart();
     if (vp9_) vp9_->reset();
     if (av1_) av1_->restart();
+    dolby_vision_.reset();
+    packet_dolby_vision_ = nullptr;
     waiting_for_key_ = true;
     hevc_skip_rasl_ = true;
   }
@@ -568,6 +571,7 @@ private:
     pic.color_range = output_format_.color_range;
     pic.mastering_display = output_format_.mastering_display;
     pic.content_light_level = output_format_.content_light_level;
+    pic.dolby_vision = packet_dolby_vision_;
     pic.buffer = std::move(hardware);
     Frame frame;
     frame.pts = pts;
@@ -1088,6 +1092,7 @@ private:
   auto decodeH265(const Packet& packet, std::vector<Frame>& output) -> OMError {
     hdr_sei::parseAnnexB(packet.bytes, true, output_format_.mastering_display, output_format_.content_light_level);
     if (!h265_) return OM_CODEC_DECODE_FAILED;
+    packet_dolby_vision_ = dolby_vision_.parseHevc(packet.bytes);
 
     OMError result = OM_SUCCESS;
     for (auto& parsed : h265_->parse(packet.bytes, true)) {
@@ -1815,6 +1820,7 @@ private:
 
   auto decodeAV1(const Packet& packet, std::vector<Frame>& output) -> OMError {
     if (!av1_) return OM_CODEC_DECODE_FAILED;
+    packet_dolby_vision_ = dolby_vision_.parseAv1(packet.bytes);
     auto frames = av1_->parse(packet.bytes);
     const auto& seq = av1_->sequenceHeader();
     if (seq.valid) {
@@ -2182,6 +2188,10 @@ private:
 
   std::unique_ptr<video_parser::AV1ObuParser> av1_;
   SlotRef av1_refs_[video_parser::AV1_NUM_REF_FRAMES] = {};
+
+  dovi::RpuParser dolby_vision_;
+  // Of the packet being decoded, for the picture made from it.
+  std::shared_ptr<const OMDolbyVisionMetadata> packet_dolby_vision_;
 };
 
 } // namespace

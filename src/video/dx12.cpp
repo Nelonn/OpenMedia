@@ -14,6 +14,7 @@
 #include <memory>
 #include <vector>
 #include <video/parser/h265_parser.hpp>
+#include <video/dovi_rpu.hpp>
 #include <video/hdr_sei.hpp>
 #include <video/decode_report.hpp>
 #include <video/reorder_queue.hpp>
@@ -63,6 +64,7 @@ class DX12Decoder final : public Decoder, private DecodeReport {
 
   dx_h264::State h264_;
   std::unique_ptr<video_parser::H265AccessUnitParser> h265_;
+  dovi::RpuParser dolby_vision_;
   dx_h265::Dpb h265_dpb_;
   dx_h264::Dpb h264_dpb_;
   D3D12_RESOURCE_STATES dpb_states_[17] = {};
@@ -203,6 +205,7 @@ public:
     reorder_.clear();
     h264_.resetPoc();
     if (h265_) h265_->restart();
+    dolby_vision_.reset();
   }
 
 private:
@@ -272,6 +275,8 @@ private:
     hdr_sei::parseAnnexB(packet.bytes, true, output_format_.mastering_display,
                          output_format_.content_light_level);
 
+    const auto dolby_vision = dolby_vision_.parseHevc(packet.bytes);
+
     if (!h265_) return Err(OM_CODEC_DECODE_FAILED);
     auto frames = h265_->parse(packet.bytes, true);
     if (frames.empty()) return Ok(std::vector<Frame> {});
@@ -334,6 +339,8 @@ private:
       if (!picture.has_value()) {
         return Err(rejectFrame(OM_CODEC_DECODE_FAILED, "H.265 could not read back slot {}", current_slot));
       }
+
+      picture->dolby_vision = dolby_vision;
 
       h265_dpb_.store(current_slot, poc, parsed.is_reference);
 
