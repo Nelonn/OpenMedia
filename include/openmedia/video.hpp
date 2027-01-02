@@ -432,6 +432,7 @@ enum class HWDeviceType : uint8_t {
   QSV,
   VIDEOTOOLBOX,
   DRM_PRIME, // Linux DMA-BUF planes (DrmPrimePicture)
+  MEDIACODEC, // Android hardware buffers (MediaCodecPicture)
 };
 
 struct OPENMEDIA_ABI HWDevice {

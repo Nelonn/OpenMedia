@@ -318,7 +318,7 @@ if (OPENMEDIA_FFMPEG)
 endif ()
 
 if (ANDROID)
-    target_link_libraries(OpenMedia PRIVATE log mediandk)
+    target_link_libraries(OpenMedia PRIVATE log mediandk nativewindow)
     target_sources(OpenMedia PRIVATE src/mediacodec.cpp)
     target_sources(OpenMedia PRIVATE src/mediaextractor.cpp)
 endif ()
