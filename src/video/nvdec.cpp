@@ -253,32 +253,10 @@ class NVDec final : public Decoder {
     output_format_.format = layout->format;
 
     // Report color properties
-    auto map_primaries = [](uint8_t p) -> OMColorPrimaries {
-      switch (p) {
-        case 1: return OM_PRIMARIES_BT709;
-        case 9: return OM_PRIMARIES_BT2020;
-        default: return OM_PRIMARIES_UNKNOWN;
-      }
-    };
-    auto map_transfer = [](uint8_t t) -> OMTransferCharacteristic {
-      switch (t) {
-        case 1: return OM_TRANSFER_BT709;
-        case 16: return OM_TRANSFER_PQ;
-        case 18: return OM_TRANSFER_HLG;
-        default: return OM_TRANSFER_UNKNOWN;
-      }
-    };
-    auto map_matrix = [](uint8_t m) -> OMColorSpace {
-      switch (m) {
-        case 1: return OM_COLOR_SPACE_BT709;
-        case 9: return OM_COLOR_SPACE_BT2020;
-        default: return OM_COLOR_SPACE_BT709;
-      }
-    };
-
-    output_format_.color_primaries = map_primaries(format->video_signal_description.color_primaries);
-    output_format_.transfer_char = map_transfer(format->video_signal_description.transfer_characteristics);
-    output_format_.color_space = map_matrix(format->video_signal_description.matrix_coefficients);
+    const auto& signal = format->video_signal_description;
+    output_format_.color_primaries = color_codes::primariesFromCode(signal.color_primaries);
+    output_format_.transfer_char = color_codes::transferFromCode(signal.transfer_characteristics);
+    output_format_.color_space = color_codes::colorSpaceFromMatrix(signal.matrix_coefficients);
     output_format_.color_range = format->video_signal_description.video_full_range_flag ? OM_COLOR_RANGE_FULL : OM_COLOR_RANGE_LIMITED;
 
     if (format->seqhdr_data_length >= sizeof(CUVIDEOFORMATEX)) {

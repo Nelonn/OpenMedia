@@ -68,6 +68,13 @@ add_test(NAME vaapi_encode_dmabuf
 # Needs VA-API H.264 encoding, H.265 decoding and DMA-BUF export.
 set_tests_properties(vaapi_encode_dmabuf PROPERTIES SKIP_RETURN_CODE 77)
 
+# h264_color_tags: every H.264 decoder reports the stream's colour alike (streams written by the test).
+add_executable(h264_color_tags h264_color_tags.cpp)
+target_link_libraries(h264_color_tags PRIVATE OpenMedia::OpenMedia)
+add_test(NAME h264_color_tags COMMAND h264_color_tags)
+# Needs the OpenH264 library.
+set_tests_properties(h264_color_tags PROPERTIES SKIP_RETURN_CODE 77)
+
 # ffmpeg_decoder_threads: the FFmpeg H.265 decoder with codec threads (frame, slice) gives every
 # picture of one thread, in order.
 add_executable(ffmpeg_decoder_threads ffmpeg_decoder_threads.cpp)

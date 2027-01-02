@@ -111,6 +111,9 @@ public:
       if (fmt == OM_FORMAT_UNKNOWN) continue;
 
       Picture pic(fmt, img->d_w, img->d_h);
+      pic.transfer_char = output_format_.transfer_char;
+      pic.color_primaries = output_format_.color_primaries;
+      pic.color_range = img->range == VPX_CR_FULL_RANGE ? OM_COLOR_RANGE_FULL : OM_COLOR_RANGE_LIMITED;
 
       switch (img->cs) {
         case VPX_CS_BT_601: pic.color_space = OM_COLOR_SPACE_BT601; break;

@@ -73,6 +73,10 @@ public:
     output_format_.width = options.format.video.width;
     output_format_.height = options.format.video.height;
     output_format_.format = OM_FORMAT_YUV420P;
+    output_format_.color_space = options.format.video.color_space;
+    output_format_.transfer_char = options.format.video.transfer_char;
+    output_format_.color_primaries = options.format.video.color_primaries;
+    output_format_.color_range = options.format.video.color_range;
     output_cs_ = XEVD_CS_YCBCR420;
     initialized_ = true;
     return OM_SUCCESS;
@@ -132,6 +136,10 @@ public:
       }
 
       Picture out_pic(pixel_format, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+      out_pic.color_space = output_format_.color_space;
+      out_pic.transfer_char = output_format_.transfer_char;
+      out_pic.color_primaries = output_format_.color_primaries;
+      out_pic.color_range = output_format_.color_range;
 
       int num_planes = img->np;
       for (int i = 0; i < num_planes; ++i) {

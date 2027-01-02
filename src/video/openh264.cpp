@@ -12,6 +12,7 @@
 #include <util/io_util.hpp>
 #include <vector>
 
+#include "dx_h264.hpp"
 #include "enc_preset.hpp"
 
 namespace openmedia {
@@ -97,6 +98,8 @@ class OpenH264Decoder final : public Decoder {
   VideoFormat output_format_ = {};
   // The parameter sets the track came with, given again to every decoder opened for it.
   std::vector<uint8_t> extradata_;
+  // OpenH264 does not pass on what the stream says of its colour: the SPS is read here as well.
+  std::unique_ptr<dx_h264::State> parameter_sets_;
 
 public:
   OpenH264Decoder() = default;
@@ -130,6 +133,13 @@ public:
     output_format_.width = options.format.video.width;
     output_format_.height = options.format.video.height;
     output_format_.format = OM_FORMAT_YUV420P;
+    output_format_.color_space = options.format.video.color_space;
+    output_format_.transfer_char = options.format.video.transfer_char;
+    output_format_.color_primaries = options.format.video.color_primaries;
+    output_format_.color_range = options.format.video.color_range;
+    parameter_sets_ = std::make_unique<dx_h264::State>();
+    parameter_sets_->parseExtradata(extradata_);
+    dx_h264::applyColorDescription(*parameter_sets_, output_format_);
     decoder_ = std::move(decoder);
     initialized_ = true;
     return OM_SUCCESS;
@@ -169,6 +179,12 @@ public:
         frames.push_back(takePicture(data, buf_info));
       }
       return Ok(std::move(frames));
+    }
+
+    // Parameter sets come in the stream too, ahead of a key picture.
+    if (packet.is_keyframe || parameter_sets_->sps.empty()) {
+      parameter_sets_->parseExtradata(packet.bytes);
+      dx_h264::applyColorDescription(*parameter_sets_, output_format_);
     }
 
     SBufferInfo buf_info = {};
@@ -226,6 +242,11 @@ private:
     output_format_.height = buf_info.UsrData.sSystemBuffer.iHeight;
 
     Picture pic(OM_FORMAT_YUV420P, output_format_.width, output_format_.height);
+    // Unknown stays unknown, as with the other decoders: a guess here would differ from theirs.
+    pic.color_space = output_format_.color_space;
+    pic.transfer_char = output_format_.transfer_char;
+    pic.color_primaries = output_format_.color_primaries;
+    pic.color_range = output_format_.color_range;
 
     const auto [luma_w, luma_h] = getPlaneDimensions(OM_FORMAT_YUV420P, 0, output_format_.width, output_format_.height);
     const auto [chroma_w, chroma_h] = getPlaneDimensions(OM_FORMAT_YUV420P, 1, output_format_.width, output_format_.height);
