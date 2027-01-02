@@ -304,8 +304,8 @@ inline auto buildSliceData(const ParsedFrame& frame) -> SliceData {
 inline void fillQMatrix(const Sps& sps, const Pps& pps, DXVA_Qmatrix_HEVC& qmatrix) {
   memset(&qmatrix, 16, sizeof(qmatrix));
   if (!sps.scaling_list_enabled_flag) return;
-  if (!pps.pps_scaling_list_data_present_flag && !sps.sps_scaling_list_data_present_flag) return;
-
+  // Enabled with neither set coding any: the default lists apply (7.4.3.2.1), not flat ones, and
+  // the parser has left them in the SPS.
   const auto& sl = pps.pps_scaling_list_data_present_flag ? pps.scaling_list_data : sps.scaling_list_data;
   memcpy(qmatrix.ucScalingLists0, sl.scaling_list_4x4, sizeof(qmatrix.ucScalingLists0));
   memcpy(qmatrix.ucScalingLists1, sl.scaling_list_8x8, sizeof(qmatrix.ucScalingLists1));
